@@ -839,13 +839,16 @@ a:focus-visible {
 
 .landmark-node {
   cursor: pointer;
+}
+
+.landmark-inner {
   transition: transform 180ms ease-out;
   transform-box: fill-box;
   transform-origin: center;
 }
 
-.landmark-node:hover {
-  transform: scale(1.1);
+.landmark-node:hover .landmark-inner {
+  transform: scale(1.08);
 }
 
 .seam-node {

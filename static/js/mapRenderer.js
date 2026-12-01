@@ -38,22 +38,25 @@ function renderLandmarks(landmarks, discoveredIds, activeLandmarkId, revealedIds
 
       return `
         <g class="landmark-node" data-landmark-id="${escapeHtml(lm.id)}" transform="translate(${lm.x}, ${lm.y})">
-          ${
-            isRevealed
-              ? `<circle cx="0" cy="0" r="24" fill="none" stroke="#C49B4B" stroke-width="2.2" class="vintage-reveal-ring" />`
-              : ""
-          }
-          ${
-            isActive
-              ? `<circle cx="0" cy="0" r="22" fill="none" stroke="#741D25" stroke-width="1.6" stroke-dasharray="3 3" opacity="0.85" />`
-              : ""
-          }
-          <circle cx="0" cy="0" r="16" fill="${fillBg}" stroke="${ringColor}" stroke-width="${
-            isActive ? 2.3 : 1.8
-          }" />
-          <circle cx="0" cy="0" r="12.5" fill="none" stroke="${ringColor}" stroke-width="0.7" opacity="0.45" />
-          <g fill="none" stroke="${ringColor}" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
-            ${landmarkGlyphInner(lm.icon)}
+          <circle cx="0" cy="0" r="24" fill="transparent" />
+          <g class="landmark-inner">
+            ${
+              isRevealed
+                ? `<circle cx="0" cy="0" r="24" fill="none" stroke="#C49B4B" stroke-width="2.2" class="vintage-reveal-ring" />`
+                : ""
+            }
+            ${
+              isActive
+                ? `<circle cx="0" cy="0" r="22" fill="none" stroke="#741D25" stroke-width="1.6" stroke-dasharray="3 3" opacity="0.85" />`
+                : ""
+            }
+            <circle cx="0" cy="0" r="16" fill="${fillBg}" stroke="${ringColor}" stroke-width="${
+              isActive ? 2.3 : 1.8
+            }" />
+            <circle cx="0" cy="0" r="12.5" fill="none" stroke="${ringColor}" stroke-width="0.7" opacity="0.45" />
+            <g fill="none" stroke="${ringColor}" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
+              ${landmarkGlyphInner(lm.icon)}
+            </g>
           </g>
           <rect x="-58" y="21" width="116" height="19" rx="3" fill="rgba(234, 224, 203, 0.95)" stroke="rgba(22, 19, 16, 0.35)" stroke-width="1" />
           <text x="0" y="34" text-anchor="middle" font-size="10.2" font-weight="600" fill="#161310" font-family="Figtree, sans-serif">
