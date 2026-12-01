@@ -14,9 +14,9 @@ function renderFeatures(features) {
       const stroke = f.stroke || "none";
       const fill = f.kind === "water" || f.kind === "river" ? "none" : f.fill || "none";
       const dash = f.dashed ? 'stroke-dasharray="5 5"' : "";
-      const opacity = f.kind === "water" ? 0.3 : f.opacity ?? 0.85;
+      const opacity = f.kind === "water" ? 0.28 : f.opacity ?? 0.85;
       const strokeColor =
-        f.kind === "road" ? "#7C2A24" : stroke === "none" ? "rgba(74, 53, 37, 0.35)" : stroke;
+        f.kind === "road" ? "#5C1B22" : stroke === "none" ? "rgba(74, 63, 51, 0.35)" : stroke;
       return `<path d="${escapeHtml(f.path)}" fill="${fill}" stroke="${strokeColor}" stroke-width="${
         f.stroke_width || 1.9
       }" ${dash} opacity="${opacity}" stroke-linecap="round" stroke-linejoin="round" />`;
@@ -25,27 +25,27 @@ function renderFeatures(features) {
 }
 
 function renderLandmarks(landmarks, discoveredIds, activeLandmarkId, revealedIds, side) {
-  const accent = side === "west" ? "#2E4660" : "#8B2429";
-  const parchmentFill = side === "west" ? "#E9EEF3" : "#F5E4DF";
+  const accent = side === "west" ? "#3E4A36" : "#741D25";
+  const parchmentFill = side === "west" ? "#DCE2D3" : "#EAD9D5";
 
   return (landmarks || [])
     .map((lm) => {
       const isDiscovered = discoveredIds.includes(lm.id);
       const isActive = lm.id === activeLandmarkId;
       const isRevealed = revealedIds.includes(lm.id);
-      const ringColor = isActive ? "#B72025" : isDiscovered ? "#3A5A3C" : accent;
-      const fillBg = isActive ? "#FFF4DF" : isDiscovered ? "#DFE9D7" : parchmentFill;
+      const ringColor = isActive ? "#741D25" : isDiscovered ? "#535E48" : accent;
+      const fillBg = isActive ? "#F2E7CF" : isDiscovered ? "#D6DED0" : parchmentFill;
 
       return `
         <g class="landmark-node" data-landmark-id="${escapeHtml(lm.id)}" transform="translate(${lm.x}, ${lm.y})">
           ${
             isRevealed
-              ? `<circle cx="0" cy="0" r="24" fill="none" stroke="#C99742" stroke-width="2.2" class="vintage-reveal-ring" />`
+              ? `<circle cx="0" cy="0" r="24" fill="none" stroke="#C49B4B" stroke-width="2.2" class="vintage-reveal-ring" />`
               : ""
           }
           ${
             isActive
-              ? `<circle cx="0" cy="0" r="22" fill="none" stroke="#B72025" stroke-width="1.6" stroke-dasharray="3 3" opacity="0.85" />`
+              ? `<circle cx="0" cy="0" r="22" fill="none" stroke="#741D25" stroke-width="1.6" stroke-dasharray="3 3" opacity="0.85" />`
               : ""
           }
           <circle cx="0" cy="0" r="16" fill="${fillBg}" stroke="${ringColor}" stroke-width="${
@@ -55,8 +55,8 @@ function renderLandmarks(landmarks, discoveredIds, activeLandmarkId, revealedIds
           <g fill="none" stroke="${ringColor}" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round">
             ${landmarkGlyphInner(lm.icon)}
           </g>
-          <rect x="-58" y="21" width="116" height="19" rx="4" fill="rgba(245, 232, 204, 0.94)" stroke="rgba(45, 30, 18, 0.35)" stroke-width="1" />
-          <text x="0" y="34" text-anchor="middle" font-size="10.2" font-weight="700" fill="#1D140E" font-family="Figtree, sans-serif">
+          <rect x="-58" y="21" width="116" height="19" rx="3" fill="rgba(234, 224, 203, 0.95)" stroke="rgba(22, 19, 16, 0.35)" stroke-width="1" />
+          <text x="0" y="34" text-anchor="middle" font-size="10.2" font-weight="600" fill="#161310" font-family="Figtree, sans-serif">
             ${escapeHtml(lm.name)}
           </text>
         </g>
@@ -66,13 +66,13 @@ function renderLandmarks(landmarks, discoveredIds, activeLandmarkId, revealedIds
 }
 
 function renderStartPoint(pt, side) {
-  const fill = side === "west" ? "#2E4660" : "#8B2429";
+  const fill = side === "west" ? "#3E4A36" : "#741D25";
   return `
     <g transform="translate(${pt.x}, ${pt.y})">
-      <circle cx="0" cy="0" r="9.5" fill="#F4EAD3" stroke="${fill}" stroke-width="2.4" />
-      <circle cx="0" cy="0" r="4" fill="#B72025" />
-      <rect x="-52" y="-31" width="104" height="19" rx="4" fill="${fill}" stroke="rgba(240,194,101,0.45)" stroke-width="0.9" />
-      <text x="0" y="-18" text-anchor="middle" font-size="10" font-weight="700" fill="#F8EED8" font-family="Figtree, sans-serif">
+      <circle cx="0" cy="0" r="9.5" fill="#F1EAE0" stroke="${fill}" stroke-width="2.4" />
+      <circle cx="0" cy="0" r="4" fill="#741D25" />
+      <rect x="-52" y="-31" width="104" height="19" rx="3" fill="${fill}" stroke="rgba(196,155,75,0.55)" stroke-width="0.9" />
+      <text x="0" y="-18" text-anchor="middle" font-size="10" font-weight="600" fill="#F1EAE0" font-family="Figtree, sans-serif">
         ${escapeHtml(pt.label)}
       </text>
     </g>
@@ -106,37 +106,37 @@ function renderSeamNodes(state, revealedIds) {
         <g class="seam-node" data-seam-id="${escapeHtml(sn.id)}" transform="translate(400, ${sn.y})">
           ${
             isRevealed
-              ? `<circle cx="0" cy="0" r="24" fill="none" stroke="#E0A948" stroke-width="2" class="vintage-reveal-ring" />`
+              ? `<circle cx="0" cy="0" r="24" fill="none" stroke="#C49B4B" stroke-width="2" class="vintage-reveal-ring" />`
               : ""
           }
           ${
             isMeeting
-              ? `<g class="knot-pulse"><circle cx="0" cy="0" r="22" fill="rgba(183,32,37,0.22)" /></g>`
+              ? `<g class="knot-pulse"><circle cx="0" cy="0" r="22" fill="rgba(116,29,37,0.28)" /></g>`
               : ""
           }
           <circle
             cx="0"
             cy="0"
             r="${isMeeting ? 11 : isMine ? 10 : 8}"
-            fill="${isMeeting ? "#B72025" : isMine ? "#D8383E" : "#F4EAD3"}"
-            stroke="${isMine || isMeeting ? "#631215" : "#4A3525"}"
+            fill="${isMeeting ? "#741D25" : isMine ? "#9E2B36" : "#EAE0CB"}"
+            stroke="${isMine || isMeeting ? "#C49B4B" : "#4A3F33"}"
             stroke-width="2"
           />
           ${
             isPartner && !isSolved
-              ? `<circle cx="0" cy="0" r="14" fill="none" stroke="#C99742" stroke-width="1.8" stroke-dasharray="3 2" />`
+              ? `<circle cx="0" cy="0" r="14" fill="none" stroke="#C49B4B" stroke-width="1.8" stroke-dasharray="3 2" />`
               : ""
           }
-          <rect x="${boxX}" y="${boxY}" width="${boxW}" height="22" rx="4" fill="${
-            isMeeting ? "#B72025" : isMine ? "#F3D3CD" : "rgba(245, 232, 204, 0.96)"
-          }" stroke="${isMeeting ? "#F0C265" : "rgba(45, 30, 18, 0.34)"}" stroke-width="1" />
+          <rect x="${boxX}" y="${boxY}" width="${boxW}" height="22" rx="3" fill="${
+            isMeeting ? "#741D25" : isMine ? "#EBDAD9" : "rgba(234, 224, 203, 0.96)"
+          }" stroke="${isMeeting ? "#C49B4B" : "rgba(22, 19, 16, 0.34)"}" stroke-width="1" />
           <text
             x="${labelX}"
             y="${labelY}"
             text-anchor="${anchor}"
             font-size="10.2"
-            font-weight="700"
-            fill="${isMeeting ? "#FFF8EA" : "#1D140E"}"
+            font-weight="600"
+            fill="${isMeeting ? "#F1EAE0" : "#161310"}"
             font-family="Figtree, sans-serif"
           >
             ${escapeHtml(label)}
@@ -150,7 +150,7 @@ function renderSeamNodes(state, revealedIds) {
 export function renderPingsMarkup(pings) {
   return (pings || [])
     .map((p) => {
-      const color = p.side === "west" ? "#2E4660" : "#B72025";
+      const color = p.side === "west" ? "#535E48" : "#741D25";
       return `
         <g transform="translate(${p.x}, ${p.y})" pointer-events="none">
           <circle cx="0" cy="0" r="12" fill="none" stroke="${color}" stroke-width="2" class="ping-ripple" />
@@ -171,14 +171,14 @@ function renderRedThread(fullMap) {
 
   return `
     <g pointer-events="none">
-      <path d="${leftCurve}" fill="none" stroke="rgba(240,194,101,0.45)" stroke-width="9" stroke-linecap="round" class="red-thread-path" />
-      <path d="${rightCurve}" fill="none" stroke="rgba(240,194,101,0.45)" stroke-width="9" stroke-linecap="round" class="red-thread-path" />
-      <path d="${leftCurve}" fill="none" stroke="#B72025" stroke-width="3.8" stroke-linecap="round" class="red-thread-path" />
-      <path d="${rightCurve}" fill="none" stroke="#B72025" stroke-width="3.8" stroke-linecap="round" class="red-thread-path" />
+      <path d="${leftCurve}" fill="none" stroke="rgba(196,155,75,0.45)" stroke-width="9" stroke-linecap="round" class="red-thread-path" />
+      <path d="${rightCurve}" fill="none" stroke="rgba(196,155,75,0.45)" stroke-width="9" stroke-linecap="round" class="red-thread-path" />
+      <path d="${leftCurve}" fill="none" stroke="#741D25" stroke-width="3.8" stroke-linecap="round" class="red-thread-path" />
+      <path d="${rightCurve}" fill="none" stroke="#741D25" stroke-width="3.8" stroke-linecap="round" class="red-thread-path" />
       <g transform="translate(400, ${mn.y})">
         <g class="knot-pulse">
-          <circle cx="0" cy="0" r="16" fill="none" stroke="#B72025" stroke-width="2" stroke-dasharray="4 3" />
-          <path d="M-8 -4 C-3 -10, 3 10, 8 4 M-8 4 C-3 10, 3 -10, 8 -4" fill="none" stroke="#6E1114" stroke-width="2.4" stroke-linecap="round" />
+          <circle cx="0" cy="0" r="16" fill="none" stroke="#C49B4B" stroke-width="2" stroke-dasharray="4 3" />
+          <path d="M-8 -4 C-3 -10, 3 10, 8 4 M-8 4 C-3 10, 3 -10, 8 -4" fill="none" stroke="#741D25" stroke-width="2.4" stroke-linecap="round" />
         </g>
       </g>
     </g>
@@ -188,16 +188,16 @@ function renderRedThread(fullMap) {
 function renderCartographicFrame(viewWidth, offsetX, mapTitle, order) {
   const ticks = [];
   for (let x = offsetX + 20; x < offsetX + viewWidth - 10; x += 40) {
-    ticks.push(`<line x1="${x}" y1="6" x2="${x}" y2="12" stroke="rgba(240,194,101,0.45)" stroke-width="1" />`);
-    ticks.push(`<line x1="${x}" y1="488" x2="${x}" y2="494" stroke="rgba(240,194,101,0.45)" stroke-width="1" />`);
+    ticks.push(`<line x1="${x}" y1="6" x2="${x}" y2="12" stroke="rgba(196,155,75,0.48)" stroke-width="1" />`);
+    ticks.push(`<line x1="${x}" y1="488" x2="${x}" y2="494" stroke="rgba(196,155,75,0.48)" stroke-width="1" />`);
   }
   return `
     <g pointer-events="none">
       ${ticks.join("")}
       <g transform="translate(${offsetX + 16}, 16)">
-        <rect x="0" y="0" width="206" height="24" rx="3" fill="rgba(23, 15, 10, 0.86)" stroke="rgba(240,194,101,0.45)" stroke-width="1" />
-        <text x="10" y="15.5" font-size="10" font-weight="600" fill="#F0C265" font-family="JetBrains Mono, monospace">
-          CHART 0${order} · ${escapeHtml(mapTitle.toUpperCase())}
+        <rect x="0" y="0" width="218" height="24" rx="3" fill="rgba(15, 14, 13, 0.9)" stroke="rgba(196,155,75,0.5)" stroke-width="1" />
+        <text x="10" y="15.5" font-size="10" font-weight="500" fill="#E0BB71" font-family="JetBrains Mono, monospace">
+          FOLIO 0${order} · ${escapeHtml(mapTitle.toUpperCase())}
         </text>
       </g>
     </g>
@@ -216,10 +216,10 @@ export function renderMapSvg(state, activeLandmarkId, revealedIds = []) {
 
   const mapTintOverlay =
     state.map_meta.id === "kyoto_lanterns"
-      ? "rgba(86, 118, 84, 0.12)"
+      ? "rgba(83, 94, 72, 0.14)"
       : state.map_meta.id === "astral_meridian"
-        ? "rgba(58, 78, 118, 0.14)"
-        : "rgba(181, 128, 62, 0.08)";
+        ? "rgba(42, 46, 54, 0.14)"
+        : "rgba(150, 118, 72, 0.08)";
 
   let parchmentLayer = "";
   let featuresMarkup = "";
@@ -269,7 +269,7 @@ export function renderMapSvg(state, activeLandmarkId, revealedIds = []) {
   }
 
   const seamLine = isSolved
-    ? `<line x1="400" y1="14" x2="400" y2="486" stroke="rgba(183, 32, 37, 0.35)" stroke-width="1.6" stroke-dasharray="6 6" />`
+    ? `<line x1="400" y1="14" x2="400" y2="486" stroke="rgba(196, 155, 75, 0.42)" stroke-width="1.6" stroke-dasharray="6 6" />`
     : "";
 
   const frameMarkup = isSolved
@@ -277,12 +277,12 @@ export function renderMapSvg(state, activeLandmarkId, revealedIds = []) {
     : renderCartographicFrame(438, side === "west" ? 0 : 362, state.map_meta.title, state.map_meta.order);
 
   return `
-    <svg id="map-svg" class="map-svg" viewBox="${viewBox}" role="img" aria-label="Vintage treasure map">
+    <svg id="map-svg" class="map-svg" viewBox="${viewBox}" role="img" aria-label="Antique cartography map">
       ${parchmentLayer}
       <g opacity="0.22" pointer-events="none">
-        <line x1="0" y1="125" x2="800" y2="125" stroke="#4A3525" stroke-width="0.7" stroke-dasharray="2 7" />
-        <line x1="0" y1="250" x2="800" y2="250" stroke="#4A3525" stroke-width="0.7" stroke-dasharray="2 7" />
-        <line x1="0" y1="375" x2="800" y2="375" stroke="#4A3525" stroke-width="0.7" stroke-dasharray="2 7" />
+        <line x1="0" y1="125" x2="800" y2="125" stroke="#4A3F33" stroke-width="0.7" stroke-dasharray="2 7" />
+        <line x1="0" y1="250" x2="800" y2="250" stroke="#4A3F33" stroke-width="0.7" stroke-dasharray="2 7" />
+        <line x1="0" y1="375" x2="800" y2="375" stroke="#4A3F33" stroke-width="0.7" stroke-dasharray="2 7" />
       </g>
       ${featuresMarkup}
       ${seamLine}

@@ -1,5 +1,6 @@
 import { iconSvg } from "./icons.js";
 import { renderMapSvg, renderPingsMarkup } from "./mapRenderer.js";
+import { cartographyStage } from "./scene3d.js";
 import { playThreadMatchSequence } from "./threadMatch.js";
 
 const appEl = document.getElementById("app");
@@ -76,6 +77,7 @@ function clearCreds() {
   state.roomView = null;
   state.lastKnownStage = null;
   state.lastKnownMapId = null;
+  state.lastMapRenderKey = null;
   state.revealedHighlightIds = [];
   if (state.roomWs) {
     state.roomWs.close();
@@ -106,10 +108,10 @@ function triggerMatchAnimationForTransition(prevStage, nextView) {
     : nextView.my_half.landmarks.slice(0, 2).map((lm) => lm.id);
 
   const title = isSolved
-    ? `Threads United · ${nextView.revealed_full_map.meeting_node.unified_name}`
+    ? `Convergence Revealed · ${nextView.revealed_full_map.meeting_node.unified_name}`
     : nextStage === 2
       ? "First Seal Linked · Threads Align"
-      : "Second Seal Linked · Seam Revealed";
+      : "Second Seal Linked · Seam Illuminated";
 
   const subtitle = isSolved
     ? nextView.revealed_full_map.finale_story
@@ -150,6 +152,8 @@ function connectRoomSocket() {
       state.screen = "room";
       state.lastKnownStage = nextView.stage;
       state.lastKnownMapId = nextView.map_meta.id;
+      cartographyStage.setMode("room");
+      cartographyStage.setMatchState("idle");
       render();
 
       if (sameMap && prevStage !== null && nextView.stage > prevStage) {
@@ -174,6 +178,7 @@ function connectRoomSocket() {
     if (ev.code === 4403 || ev.code === 4404) {
       clearCreds();
       state.screen = "lobby";
+      cartographyStage.setMode("lobby");
       state.lobbyStatus = { kind: "error", text: "Expedition room expired or closed." };
       render();
     }
@@ -237,6 +242,7 @@ function handleFindStranger() {
     state.matchingWs.close();
     state.matchingWs = null;
     state.lobbyStatus = null;
+    cartographyStage.setMatchState("idle");
     render();
     return;
   }
@@ -248,11 +254,12 @@ function handleFindStranger() {
   });
   const ws = new WebSocket(wsUrl(`/ws/matchmake?${params.toString()}`));
   state.matchingWs = ws;
+  cartographyStage.setMatchState("searching");
   state.lobbyStatus = {
     kind: "waiting",
     text: state.allowSelfMatch
-      ? "Listening in pool (Solo 2-tab test mode enabled)..."
-      : "Listening across the meridian for another traveler (same-browser self-match blocked)...",
+      ? "Astrolabe calibrated in solo 2-tab mode—awaiting paired signal..."
+      : "Astrolabe sweeping the pool for an eligible stranger (self-match blocked)...",
   };
   render();
 
@@ -260,7 +267,11 @@ function handleFindStranger() {
     const msg = JSON.parse(ev.data);
     if (msg.type === "matched") {
       state.matchingWs = null;
-      state.lobbyStatus = null;
+      cartographyStage.setMatchState("matched");
+      state.lobbyStatus = {
+        kind: "success",
+        text: `Matched with partner in Room ${msg.payload.room_code}. Entering chart...`,
+      };
       saveCreds(msg.payload);
       connectRoomSocket();
     }
@@ -268,6 +279,7 @@ function handleFindStranger() {
   ws.onclose = () => {
     if (state.matchingWs === ws) {
       state.matchingWs = null;
+      cartographyStage.setMatchState("idle");
     }
   };
 }
@@ -290,161 +302,202 @@ function renderLobby() {
     })
     .join("");
 
+  const isSearching = Boolean(state.matchingWs);
+
   return `
-    <header class="archive-bar">
-      <div class="archive-brand">
-        <span class="pulse-dot" aria-hidden="true"></span>
-        <span>RED STRING ARCHIVE · CARTOGRAPHY DIVISION · TWO HALVES</span>
+    <header class="masthead">
+      <div class="masthead-brand">
+        <span class="masthead-dot" aria-hidden="true"></span>
+        <span>ATLAS OF CONVERGENCE · EDITION III</span>
       </div>
-      <div class="archive-actions">
-        <button type="button" id="top-create-btn" class="btn btn-sm btn-obsidian">[+] NEW EXPEDITION</button>
-        <button type="button" id="top-focus-join-btn" class="btn btn-sm btn-brass">ENTER CODE</button>
-      </div>
+      <nav class="masthead-nav" aria-label="Primary actions">
+        <button type="button" id="nav-console-btn" class="btn btn-sm btn-gold">
+          ENTER EXPEDITION
+        </button>
+        <button type="button" id="top-create-btn" class="btn btn-sm btn-burgundy">
+          PRIVATE FOLIO
+        </button>
+      </nav>
     </header>
 
-    <main class="landing-spread">
-      <article class="dossier-sheet">
-        <div>
-          <div class="dossier-meta-row">
-            <span class="dossier-file-tag">FILE 003-A · CLASSIFICATION: ASYMMETRIC</span>
-            <span class="rubber-stamp">HALF MAP · EYES ONLY</span>
-          </div>
-
-          <h1 class="dossier-title">TWO STRANGERS. ONE TORN MAP.</h1>
-
-          <p class="dossier-body">
-            Two travelers awaken with opposite halves of an antique parchment chart. Your sheet
-            carries half the coastlines, carved landmarks, and riddle fragments—while a stranger
-            across the table holds the missing half. Share field notes in the expedition room,
-            align two dual-key seals, and weave the crimson thread where your journeys intersect.
-          </p>
-
-          <div class="dossier-warning">
-            NOTICE: NEITHER HALVES NOR CLUES ARE SHARED BY DEFAULT. COOPERATION IS MANDATORY.
-          </div>
+    <div id="landing-story">
+      <section class="story-act act-hero">
+        <div class="hero-folio-tag">CARTOGRAPHIC DUET · ASYMMETRIC EXPEDITION</div>
+        <h1 class="hero-display">TWO HALVES OF AN UNFINISHED ATLAS</h1>
+        <p class="hero-subtitle">
+          A shared evening of cartographic deduction—each partner holds one torn folio,
+          illuminated only when two threads meet across the meridian.
+        </p>
+        <div class="hero-cta-bar">
+          <button type="button" id="hero-begin-btn" class="btn btn-burgundy">
+            ${iconSvg("compass", 16)} Open the Expedition Desk
+          </button>
+          <button type="button" id="hero-join-btn" class="btn">
+            Join by Room Code
+          </button>
         </div>
-
-        <div class="dossier-controls">
-          <div>
-            <label for="codename-input" class="mono" style="display:block;font-size:0.74rem;color:#4a3525;margin-bottom:5px;">
-              TRAVELER CODENAME (OPTIONAL)
-            </label>
-            <input
-              id="codename-input"
-              class="dossier-input"
-              style="width:100%;"
-              maxlength="28"
-              placeholder="e.g. Paper Heron (leave blank for random alias)"
-              value="${escapeHtml(state.codenameInput)}"
-            />
-          </div>
-
-          ${
-            state.lobbyStatus
-              ? `<div class="status-banner ${state.lobbyStatus.kind}">
-                  <span>${escapeHtml(state.lobbyStatus.text)}</span>
-                  ${
-                    state.matchingWs
-                      ? `<button type="button" id="cancel-match-btn" class="btn btn-sm">Cancel</button>`
-                      : ""
-                  }
-                </div>`
-              : ""
-          }
-
-          <div class="dossier-cta-row">
-            <button type="button" id="find-stranger-btn" class="btn btn-crimson">
-              ${iconSvg("users", 16)} ${state.matchingWs ? "SEARCHING..." : "FIND A STRANGER →"}
-            </button>
-            <button type="button" id="create-room-btn" class="btn btn-obsidian">
-              ${iconSvg("compass", 16)} CREATE PRIVATE ROOM
-            </button>
-          </div>
-          <label class="mono" style="display:flex;align-items:center;gap:8px;font-size:0.75rem;color:#4a3525;cursor:pointer;user-select:none;">
-            <input type="checkbox" id="allow-self-toggle" ${state.allowSelfMatch ? "checked" : ""} />
-            Allow same-browser 2-tab matchmaking test (disables self-match guard)
-          </label>
+        <div class="scroll-cue" aria-hidden="true">
+          <span>Scroll to Unfold</span>
+          <span class="scroll-cue-line"></span>
         </div>
-      </article>
+      </section>
 
-      <aside class="evidence-console">
-        <div class="evidence-frame">
-          <div class="evidence-map-stage">
-            <img src="/static/assets/map_west_parchment.png" alt="Torn West treasure map half" />
-            <img src="/static/assets/map_east_parchment.png" alt="Torn East treasure map half" />
-            <svg class="evidence-thread-overlay" viewBox="0 0 420 200" aria-hidden="true">
-              <path
-                d="M 86 112 C 145 78, 185 128, 210 100 C 238 72, 282 128, 336 122"
-                fill="none"
-                stroke="#DE3339"
-                stroke-width="2.6"
-                stroke-dasharray="6 4"
-              />
-              <circle cx="86" cy="112" r="5" fill="#3D5873" stroke="#F0DFBE" stroke-width="1.5" />
-              <circle cx="336" cy="122" r="5" fill="#B72025" stroke="#F0DFBE" stroke-width="1.5" />
-              <circle cx="210" cy="100" r="7" fill="#DE3339" stroke="#F0C265" stroke-width="2" />
-            </svg>
-          </div>
-          <div class="evidence-footer">
-            <span>CLASSIFIED · TWO HALVES</span>
-            <span class="live-trace-tag">LIVE TRACE</span>
-          </div>
+      <section class="story-act chapters-grid" aria-label="Expedition chapters">
+        <div class="chapter-stack">
+          <article class="chapter-folio">
+            <div class="chapter-numeral">FOLIO I · THE FRACTURE</div>
+            <h2 class="chapter-title">Two perspectives, divided at the seam.</h2>
+            <p class="chapter-copy">
+              One traveler receives the western coastline, stone numerals, and tide chimes.
+              The other holds eastern sea-stacks, celestial bearings, and heraldic crests.
+              What lies beyond your torn edge remains strictly concealed on the server.
+            </p>
+          </article>
+
+          <article class="chapter-folio">
+            <div class="chapter-numeral">FOLIO II · COMPLEMENTARY BEARINGS</div>
+            <h2 class="chapter-title">No riddle resolves in solitude.</h2>
+            <p class="chapter-copy">
+              Exchange observations in the dispatch ledger, pin fragments to the shared board,
+              and pair complementary tokens across two sequential brass seals to narrow the seam.
+            </p>
+          </article>
+
+          <article class="chapter-folio">
+            <div class="chapter-numeral">FOLIO III · THE CONVERGENCE</div>
+            <h2 class="chapter-title">Where both paths draw a single thread.</h2>
+            <p class="chapter-copy">
+              When both partners lock onto the true crossing, the torn vellum mends into one
+              chart and a burgundy silk filament traces your convergence point in candlelit relief.
+            </p>
+          </article>
         </div>
+        <div class="chapter-spacer" aria-hidden="true"></div>
+      </section>
 
-        <div>
-          <div class="mono" style="font-size:0.74rem;color:var(--ink-cream-muted);margin-bottom:7px;">
-            SELECT EXPEDITION CHART (3 MAPS + TIMER)
-          </div>
-          <div class="chart-list">${mapList}</div>
-        </div>
-
-        <div class="vault-teaser">
-          <img src="/static/assets/treasure_chest.jpg" alt="Ancient runic treasure chest reward" />
-          <div>
-            <div style="font-family:var(--font-display);font-size:0.9rem;color:var(--gold-bright);">
-              The Convergence Vault
+      <section id="expedition-console-section" class="story-act">
+        <div class="expedition-console">
+          <article class="parchment-dossier">
+            <div>
+              <div class="dossier-head-row">
+                <span class="mono" style="font-size:0.72rem;letter-spacing:0.12em;color:#4a3f33;">
+                  ARCHIVE FOLIO 003-A · LIVE MATCHMAKING
+                </span>
+                <span class="archive-stamp">EYES ONLY · HALF CHART</span>
+              </div>
+              <h2 class="dossier-heading">Enter the Shared Study</h2>
+              <p class="dossier-prose">
+                Step into the random traveler pool to pair with an online partner, or open a
+                private room code to invite someone directly across any browser or device.
+              </p>
             </div>
-            <div style="font-size:0.79rem;color:var(--ink-cream-muted);">
-              Unite both torn halves before the expedition clock enters overtime to unlock the chest.
+
+            <div style="display:flex;flex-direction:column;gap:12px;">
+              <div>
+                <label for="codename-input" class="mono" style="display:block;font-size:0.72rem;letter-spacing:0.08em;color:#4a3f33;margin-bottom:5px;">
+                  TRAVELER ALIAS (OPTIONAL)
+                </label>
+                <input
+                  id="codename-input"
+                  class="dossier-input"
+                  maxlength="28"
+                  placeholder="e.g. Paper Heron (leave blank for random)"
+                  value="${escapeHtml(state.codenameInput)}"
+                />
+              </div>
+
+              <div class="match-beacon">
+                <div class="astrolabe-ring ${isSearching ? "searching" : ""}" aria-hidden="true"></div>
+                <div style="flex:1;">
+                  <div class="mono" style="font-size:0.72rem;letter-spacing:0.08em;color:var(--gold-bright);">
+                    ${isSearching ? "POOL STATUS · SWEEPING MERIDIAN" : "POOL STATUS · READY"}
+                  </div>
+                  <div style="font-size:0.84rem;color:var(--ivory-muted);">
+                    ${
+                      state.lobbyStatus
+                        ? escapeHtml(state.lobbyStatus.text)
+                        : "Uniform random selection among eligible live travelers."
+                    }
+                  </div>
+                </div>
+                ${
+                  isSearching
+                    ? `<button type="button" id="cancel-match-btn" class="btn btn-sm">Cancel</button>`
+                    : ""
+                }
+              </div>
+
+              <div class="cta-pair">
+                <button type="button" id="find-stranger-btn" class="btn btn-burgundy">
+                  ${iconSvg("users", 16)} ${isSearching ? "Searching..." : "Find a Stranger"}
+                </button>
+                <button type="button" id="create-room-btn" class="btn btn-parchment">
+                  ${iconSvg("compass", 16)} Create Private Room
+                </button>
+              </div>
+
+              <label class="mono" style="display:flex;align-items:center;gap:8px;font-size:0.74rem;color:#4a3f33;cursor:pointer;user-select:none;">
+                <input type="checkbox" id="allow-self-toggle" ${state.allowSelfMatch ? "checked" : ""} />
+                Allow same-browser 2-tab matchmaking test (disables self-match guard)
+              </label>
+            </div>
+          </article>
+
+          <aside style="display:flex;flex-direction:column;justify-content:space-between;gap:16px;">
+            <div>
+              <div class="mono" style="font-size:0.73rem;letter-spacing:0.12em;color:var(--gold);margin-bottom:10px;">
+                SELECT CARTOGRAPHIC EDITION (3 MAPS + TIMER)
+              </div>
+              <div class="chart-list">${mapList}</div>
+            </div>
+
+            <div style="padding-top:10px;border-top:1px solid var(--gold-hairline);">
+              <div class="mono" style="font-size:0.72rem;letter-spacing:0.1em;color:var(--ivory-muted);margin-bottom:8px;">
+                HAVE AN INVITATION CODE?
+              </div>
+              <form id="join-form" class="join-row">
+                <input
+                  id="join-code-input"
+                  class="text-input mono"
+                  maxlength="6"
+                  placeholder="ROOM CODE"
+                  value="${escapeHtml(state.joinCodeInput)}"
+                />
+                <button type="submit" class="btn btn-gold">Join Folio</button>
+              </form>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <section class="story-act" style="padding-top:16px;">
+        <div class="colophon-plate">
+          <div class="colophon-media">
+            <img src="/static/assets/treasure_chest.jpg" alt="Illuminated archive vault chest" />
+            <div class="colophon-scrim"></div>
+          </div>
+          <div>
+            <div class="chapter-numeral">COLOPHON · CONVERGENCE ARTIFACT</div>
+            <h2 class="chapter-title">Every match unlocks a shared discovery.</h2>
+            <p class="chapter-copy" style="margin-bottom:16px;">
+              Built around authentic server-enforced asymmetry, live WebSocket synchronization,
+              and three escalating cartographic puzzles. Test side-by-side with the 2nd Tab
+              helper or connect across separate laptops.
+            </p>
+            <div class="mono" style="font-size:0.76rem;color:var(--gold);">
+              &gt; REAL-TIME WEBSOCKETS · STRICT SERVER PROJECTION · OVERTIME GRACE TIMER
             </div>
           </div>
         </div>
-
-        <form id="join-form" class="join-row">
-          <input
-            id="join-code-input"
-            class="text-input mono"
-            maxlength="6"
-            placeholder="ENTER ROOM CODE"
-            value="${escapeHtml(state.joinCodeInput)}"
-          />
-          <button type="submit" class="btn btn-brass">JOIN ROOM</button>
-        </form>
-      </aside>
-    </main>
-
-    <section class="chronicle-strip" aria-label="Expedition protocol">
-      <div class="chronicle-head">
-        <span class="dots-row" aria-hidden="true">
-          <span style="background:#b72025;"></span>
-          <span style="background:#c99742;"></span>
-          <span style="background:#4c6c4d;"></span>
-        </span>
-        <span>EXPEDITION/JOURNAL · ASYMMETRIC CARTOGRAPHY PROTOCOL V3.0</span>
-      </div>
-      <div class="chronicle-lines">
-        <div>&gt; west_half: renders left torn parchment, harbor/valley landmarks &amp; private riddles.</div>
-        <div>&gt; east_half: renders right torn parchment, compass/constellation ciphers &amp; seam crests.</div>
-        <div>&gt; thread_match: hands clasp when clues align, illuminating the crimson route &amp; treasure vault.</div>
-      </div>
-    </section>
+      </section>
+    </div>
   `;
 }
 
 function renderRoom(v) {
   const isWest = v.my_side === "west";
   const sideLabel = isWest ? "West Half" : "East Half";
-  const sidePillClass = isWest ? "pill-mist" : "pill-blossom";
+  const sidePillClass = isWest ? "pill-olive" : "pill-burgundy";
   const partnerLabel = v.partner_codename
     ? `${v.partner_codename} (${v.partner_connected ? "Online" : "Reconnecting"})`
     : "Awaiting Partner";
@@ -464,7 +517,7 @@ function renderRoom(v) {
         <article class="clue-card ${isHighlighted ? "highlighted" : ""}">
           <div>
             <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-              <span class="pill ${isWest ? "pill-mist" : "pill-blossom"}">
+              <span class="pill ${isWest ? "pill-olive" : "pill-burgundy"}">
                 ${iconSvg(c.symbol, 13)} ${escapeHtml(c.badge_text)}
               </span>
             </div>
@@ -475,13 +528,13 @@ function renderRoom(v) {
             ${
               canSlot
                 ? `<button type="button" class="btn btn-sm ${
-                    isSlotted ? "btn-crimson" : "btn-obsidian"
+                    isSlotted ? "btn-burgundy" : "btn-parchment"
                   }" data-slot-token="${c.id}">
-                    ${isSlotted ? "Slotted" : "Slot to Lock"}
+                    ${isSlotted ? "Slotted" : "Slot to Seal"}
                   </button>`
                 : ""
             }
-            <button type="button" class="btn btn-sm btn-parchment" data-share-clue="${c.id}" ${
+            <button type="button" class="btn btn-sm" data-share-clue="${c.id}" ${
               isShared ? "disabled" : ""
             }>
               ${iconSvg("share", 13)} ${isShared ? "Pinned" : "Pin Note"}
@@ -510,36 +563,34 @@ function renderRoom(v) {
       return `
         <div class="finale-card">
           <div class="finale-chest-banner">
-            <img src="/static/assets/treasure_chest.jpg" alt="Discovered runic treasure chest" />
+            <img src="/static/assets/treasure_chest.jpg" alt="Convergence vault artifact" />
             <div class="finale-chest-scrim"></div>
           </div>
           <div class="finale-chest-body">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
-              <span class="pill pill-crimson">${iconSvg("thread", 13)} Treasure Vault Unlocked</span>
+              <span class="pill pill-burgundy">${iconSvg("thread", 13)} Vault Discovered</span>
               <span class="mono" style="font-size:0.82rem;color:var(--gold-bright);">Solved in ${
                 v.elapsed_seconds
               }s</span>
             </div>
-            <h3 style="font-size:1.22rem;color:var(--gold-bright);margin-bottom:6px;">
+            <h3 style="font-size:1.24rem;color:var(--gold-bright);margin-bottom:6px;">
               ${escapeHtml(v.revealed_full_map.meeting_node.unified_name)}
             </h3>
-            <p style="font-family:var(--font-serif);font-size:0.9rem;color:var(--ink-cream);margin-bottom:12px;">
+            <p style="font-family:var(--font-serif);font-size:0.96rem;color:var(--parchment);margin-bottom:14px;">
               ${escapeHtml(v.revealed_full_map.finale_story)}
             </p>
-            <button type="button" id="replay-match-btn" class="btn btn-sm btn-brass">
-              ${iconSvg("thread", 13)} Replay Thread Match
+            <button type="button" id="replay-match-btn" class="btn btn-sm btn-gold">
+              ${iconSvg("thread", 13)} Replay 3D Thread Connection
             </button>
           </div>
         </div>
-        <div style="font-size:0.84rem;font-weight:600;color:var(--ink-cream-muted);">
-          Unfold another chart:
-        </div>
+        <div style="font-size:0.82rem;color:var(--ivory-muted);">Unfold another edition:</div>
         <div class="map-switch-row">
           ${v.available_maps
             .map(
               (m) => `
             <button type="button" class="btn btn-sm ${
-              m.id === v.map_meta.id ? "btn-brass" : ""
+              m.id === v.map_meta.id ? "btn-gold" : ""
             }" data-switch-map="${m.id}">
               ${m.order}. ${escapeHtml(m.title)}
             </button>
@@ -554,7 +605,7 @@ function renderRoom(v) {
       const wFilled = Boolean(v.lock_slots.west_token_id);
       const eFilled = Boolean(v.lock_slots.east_token_id);
       return `
-        <p style="font-size:0.87rem;color:var(--ink-cream-muted);">${escapeHtml(
+        <p style="font-family:var(--font-serif);font-size:0.95rem;color:var(--ivory-muted);">${escapeHtml(
           v.current_lock_prompt
         )}</p>
         <div class="lock-pair-box">
@@ -571,7 +622,7 @@ function renderRoom(v) {
                 : ""
             }
           </div>
-          <div style="color:var(--gold-bright);font-weight:700;font-size:1.1rem;">+</div>
+          <div style="color:var(--gold-bright);font-weight:600;font-size:1.1rem;">+</div>
           <div class="slot-well ${eFilled ? "filled-east" : ""}">
             <span class="slot-side-label">East Token</span>
             <span class="slot-value">${
@@ -599,7 +650,7 @@ function renderRoom(v) {
     const mySeam = isWest ? v.seam_selections.west_seam_id : v.seam_selections.east_seam_id;
     const partnerSeam = isWest ? v.seam_selections.east_seam_id : v.seam_selections.west_seam_id;
     return `
-      <p style="font-size:0.87rem;color:var(--ink-cream-muted);">${escapeHtml(
+      <p style="font-family:var(--font-serif);font-size:0.95rem;color:var(--ivory-muted);">${escapeHtml(
         v.current_lock_prompt
       )}</p>
       <div class="seam-list">
@@ -612,22 +663,22 @@ function renderRoom(v) {
                 sn.id
               }">
                 <div>
-                  <div style="font-weight:700;font-size:0.9rem;color:var(--ink-cream);">${escapeHtml(
+                  <div style="font-weight:600;font-size:0.9rem;color:var(--ivory);">${escapeHtml(
                     sn.my_label
                   )}</div>
-                  <div style="font-size:0.79rem;color:var(--ink-cream-muted);">${escapeHtml(
+                  <div style="font-family:var(--font-serif);font-size:0.84rem;color:var(--ivory-muted);">${escapeHtml(
                     sn.my_inscription
                   )}</div>
                 </div>
                 <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px;">
                   ${
                     pickedByMe
-                      ? `<span class="pill pill-crimson">${iconSvg("pin", 12)} Your Pin</span>`
+                      ? `<span class="pill pill-burgundy">${iconSvg("pin", 12)} Your Pin</span>`
                       : `<span class="pill pill-gold">Pin Crossing</span>`
                   }
                   ${
                     pickedByPartner
-                      ? `<span class="pill pill-sage">Partner Pinned Here</span>`
+                      ? `<span class="pill pill-olive">Partner Pinned Here</span>`
                       : ""
                   }
                 </div>
@@ -655,15 +706,15 @@ function renderRoom(v) {
   return `
     <header class="room-topbar">
       <div class="topbar-left">
-        <span class="pill pill-crimson">${iconSvg("thread", 14)} Red String</span>
+        <span class="pill pill-burgundy">${iconSvg("thread", 14)} Atlas</span>
         <h1 class="topbar-title">${escapeHtml(v.map_meta.title)}</h1>
         <span class="pill ${sidePillClass}">${sideLabel} · ${escapeHtml(v.my_codename)}</span>
-        <span class="pill ${v.partner_connected ? "pill-sage" : "pill-gold"}">
+        <span class="pill ${v.partner_connected ? "pill-olive" : "pill-gold"}">
           ${iconSvg("users", 13)} ${escapeHtml(partnerLabel)}
         </span>
       </div>
       <div class="topbar-right">
-        <select id="map-switch-select" class="text-input" style="min-height:34px;padding:4px 10px;font-size:0.83rem;" aria-label="Switch map">
+        <select id="map-switch-select" class="text-input" style="min-height:36px;padding:4px 10px;font-size:0.82rem;" aria-label="Switch map">
           ${mapSelectorBar}
         </select>
         <div class="room-code-chip">
@@ -671,7 +722,7 @@ function renderRoom(v) {
           <button type="button" id="copy-link-btn" class="btn btn-sm" style="min-height:28px;padding:2px 8px;">
             ${iconSvg("copy", 13)} ${state.copiedNotice ? "Copied" : "Invite"}
           </button>
-          <button type="button" class="btn btn-sm btn-brass" data-open-partner="1" style="min-height:28px;padding:2px 8px;">
+          <button type="button" class="btn btn-sm btn-gold" data-open-partner="1" style="min-height:28px;padding:2px 8px;">
             ${iconSvg("external", 13)} 2nd Tab
           </button>
         </div>
@@ -695,15 +746,15 @@ function renderRoom(v) {
               <h2 style="font-size:1.15rem;color:var(--parchment-light);">
                 ${
                   v.status === "solved"
-                    ? "Unified Expedition Chart · Thread Knotted"
-                    : `Private Chart Fragment (${sideLabel})`
+                    ? "Unified Cartographic Folio · Thread Knotted"
+                    : `Private Folio Fragment (${sideLabel})`
                 }
               </h2>
-              <p style="font-size:0.82rem;color:var(--ink-cream-muted);">
+              <p style="font-family:var(--font-serif);font-style:italic;font-size:0.88rem;color:var(--ivory-muted);">
                 ${
                   v.status === "solved"
-                    ? "Both torn halves are mended—follow the crimson thread to the meeting point."
-                    : "Click landmarks on your parchment half to inspect clues, or click open terrain to ping."
+                    ? "Both torn halves are united beneath the burgundy silk filament."
+                    : "Click landmarks to inspect notes, or click terrain to send a coordinate ripple."
                 }
               </p>
             </div>
@@ -716,8 +767,10 @@ function renderRoom(v) {
             }
           </div>
 
-          <div id="map-frame-slot" class="map-frame ${v.status === "solved" ? "solved" : ""}">
-            ${renderMapSvg(v, state.activeLandmarkId, state.revealedHighlightIds)}
+          <div class="map-3d-stage">
+            <div id="map-frame-slot" class="map-frame ${v.status === "solved" ? "solved" : ""}">
+              ${renderMapSvg(v, state.activeLandmarkId, state.revealedHighlightIds)}
+            </div>
           </div>
 
           <div class="map-caption-bar">
@@ -732,8 +785,8 @@ function renderRoom(v) {
 
         <div class="desk-panel">
           <div class="map-header-row" style="margin-bottom:10px;">
-            <h2 style="font-size:1.08rem;color:var(--parchment-light);">Private Field Notes</h2>
-            <span class="mono" style="font-size:0.75rem;color:var(--ink-cream-muted);">ONLY VISIBLE TO ${sideLabel.toUpperCase()}</span>
+            <h2 style="font-size:1.06rem;color:var(--parchment-light);">Private Field Notes</h2>
+            <span class="mono" style="font-size:0.74rem;color:var(--gold);">ONLY VISIBLE TO ${sideLabel.toUpperCase()}</span>
           </div>
           <div class="clues-grid">${cluesHtml}</div>
         </div>
@@ -749,17 +802,17 @@ function renderRoom(v) {
               II. Second Seal
             </div>
             <div class="stage-step ${v.stage === 3 ? "active" : v.stage > 3 ? "done" : ""}">
-              III. Meeting Pin
+              III. Convergence
             </div>
           </div>
 
           <div class="map-header-row" style="margin-bottom:8px;">
-            <h2 style="font-size:1.12rem;color:var(--parchment-light);">${escapeHtml(
+            <h2 style="font-size:1.1rem;color:var(--parchment-light);">${escapeHtml(
               v.current_lock_title
             )}</h2>
             ${
               v.status === "playing" && v.stage <= 3
-                ? `<button type="button" id="hint-btn" class="btn btn-sm btn-brass" ${
+                ? `<button type="button" id="hint-btn" class="btn btn-sm btn-gold" ${
                     v.hints_used.includes(v.stage) ? "disabled" : ""
                   }>
                     ${iconSvg("hint", 14)} ${
@@ -774,7 +827,7 @@ function renderRoom(v) {
 
           ${
             activeHint
-              ? `<div class="hint-box"><strong>Explorer Hint:</strong> ${escapeHtml(activeHint)}</div>`
+              ? `<div class="hint-box"><strong>Archivist Hint:</strong> ${escapeHtml(activeHint)}</div>`
               : ""
           }
 
@@ -794,13 +847,13 @@ function renderRoom(v) {
         <section class="desk-panel">
           <div class="map-header-row" style="margin-bottom:8px;">
             <h2 style="font-size:1.02rem;color:var(--parchment-light);">Shared Evidence Board</h2>
-            <span class="mono" style="font-size:0.75rem;color:var(--ink-cream-muted);">${
+            <span class="mono" style="font-size:0.74rem;color:var(--ivory-muted);">${
               v.shared_notes.length
             } PINNED</span>
           </div>
           ${
             v.shared_notes.length === 0
-              ? `<p style="font-size:0.83rem;color:var(--ink-cream-muted);">Pin a private field note to share its wording across the seam.</p>`
+              ? `<p style="font-family:var(--font-serif);font-size:0.88rem;color:var(--ivory-muted);">Pin a private field note to share its inscription across the seam.</p>`
               : `<div class="notes-list">
                   ${v.shared_notes
                     .map(
@@ -809,7 +862,7 @@ function renderRoom(v) {
                       <div style="font-weight:700;margin-bottom:2px;">
                         ${escapeHtml(n.author)} · ${escapeHtml(n.title)}
                       </div>
-                      <div style="color:#3a291b;">${escapeHtml(n.text)}</div>
+                      <div style="color:var(--ink-sepia);">${escapeHtml(n.text)}</div>
                     </div>
                   `
                     )
@@ -842,10 +895,10 @@ function renderRoom(v) {
               id="chat-input"
               class="text-input"
               maxlength="300"
-              placeholder="Compare clues or seam carvings..."
+              placeholder="Compare clues or seam inscriptions..."
               value="${escapeHtml(state.chatDraft)}"
             />
-            <button type="submit" class="btn btn-crimson btn-sm">
+            <button type="submit" class="btn btn-burgundy btn-sm">
               ${iconSvg("send", 14)} Send
             </button>
           </form>
@@ -853,6 +906,30 @@ function renderRoom(v) {
       </aside>
     </main>
   `;
+}
+
+function attachMap3dTilt() {
+  const frame = document.getElementById("map-frame-slot");
+  if (!frame) return;
+  const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+  if (reducedMotion) return;
+
+  frame.addEventListener("pointermove", (e) => {
+    const rect = frame.getBoundingClientRect();
+    const nx = (e.clientX - rect.left) / Math.max(1, rect.width) - 0.5;
+    const ny = (e.clientY - rect.top) / Math.max(1, rect.height) - 0.5;
+    frame.style.setProperty("--tilt-y", `${(nx * 5).toFixed(2)}deg`);
+    frame.style.setProperty("--tilt-x", `${(-ny * 4).toFixed(2)}deg`);
+    frame.style.setProperty("--lamp-x", `${((nx + 0.5) * 100).toFixed(1)}%`);
+    frame.style.setProperty("--lamp-y", `${((ny + 0.5) * 100).toFixed(1)}%`);
+  });
+
+  frame.addEventListener("pointerleave", () => {
+    frame.style.setProperty("--tilt-y", "0deg");
+    frame.style.setProperty("--tilt-x", "0deg");
+    frame.style.setProperty("--lamp-x", "50%");
+    frame.style.setProperty("--lamp-y", "45%");
+  });
 }
 
 function bindEvents() {
@@ -875,11 +952,19 @@ function bindEvents() {
         render();
       });
     });
+
+    const scrollToConsole = (focusJoin = false) => {
+      document.getElementById("expedition-console-section")?.scrollIntoView({ behavior: "smooth" });
+      if (focusJoin) {
+        setTimeout(() => document.getElementById("join-code-input")?.focus(), 420);
+      }
+    };
+
+    document.getElementById("nav-console-btn")?.addEventListener("click", () => scrollToConsole(false));
+    document.getElementById("hero-begin-btn")?.addEventListener("click", () => scrollToConsole(false));
+    document.getElementById("hero-join-btn")?.addEventListener("click", () => scrollToConsole(true));
     document.getElementById("create-room-btn")?.addEventListener("click", handleCreateRoom);
     document.getElementById("top-create-btn")?.addEventListener("click", handleCreateRoom);
-    document.getElementById("top-focus-join-btn")?.addEventListener("click", () => {
-      document.getElementById("join-code-input")?.focus();
-    });
     document.getElementById("find-stranger-btn")?.addEventListener("click", handleFindStranger);
     document.getElementById("cancel-match-btn")?.addEventListener("click", handleFindStranger);
     document.getElementById("allow-self-toggle")?.addEventListener("change", (e) => {
@@ -889,12 +974,19 @@ function bindEvents() {
       e.preventDefault();
       handleJoinRoom();
     });
+
+    cartographyStage.setMode("lobby");
+    cartographyStage.setupLandingScroll();
     return;
   }
+
+  cartographyStage.clearScrollTriggers();
+  cartographyStage.setMode("room");
 
   document.getElementById("leave-room-btn")?.addEventListener("click", () => {
     clearCreds();
     state.screen = "lobby";
+    cartographyStage.setMode("lobby");
     render();
   });
 
@@ -962,8 +1054,11 @@ function bindEvents() {
     }
   });
 
+  attachMap3dTilt();
+
   const mapSvg = document.getElementById("map-svg");
-  if (mapSvg) {
+  if (mapSvg && !mapSvg.dataset.bound) {
+    mapSvg.dataset.bound = "1";
     mapSvg.querySelectorAll("[data-landmark-id]").forEach((node) => {
       node.addEventListener("click", (e) => {
         e.stopPropagation();
