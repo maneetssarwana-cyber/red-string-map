@@ -1,0 +1,28 @@
+[project]
+name = "red-string-map"
+version = "0.1.0"
+description = "PS 03 — Two Halves of a Map (Red String Theory): asymmetric two-player treasure map puzzle over WebSockets."
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.141.0",
+  "uvicorn>=0.53.0",
+  "pydantic>=2.13.0",
+  "websockets>=17.0",
+]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
