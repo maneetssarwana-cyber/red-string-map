@@ -7,8 +7,12 @@ dependencies = [
   "fastapi>=0.141.0",
   "uvicorn>=0.53.0",
   "pydantic>=2.13.0",
+  "httpx>=0.28.0",
   "websockets>=17.0",
 ]
+
+[tool.vercel]
+entrypoint = "app.main:app"
 
 [tool.mypy]
 python_version = "3.14"

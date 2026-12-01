@@ -1,5 +1,11 @@
--- Atlas of Convergence (PS 03) — Supabase PostgreSQL Schema & Atomic Matchmaking RPCs
--- Run this SQL in your Supabase SQL Editor before deploying to Vercel.
+-- Atlas of Convergence (PS 03) — Supabase PostgreSQL Schema & Secret-Gated Atomic Matchmaking RPCs
+
+create schema if not exists private;
+
+create table if not exists private.app_secrets (
+  key text primary key,
+  val text not null
+);
 
 create table if not exists public.rst_rooms (
   room_code text primary key,
@@ -17,7 +23,7 @@ create table if not exists public.rst_matchmaking_queue (
   client_id text not null,
   codename text not null,
   map_id text not null,
-  status text not null default 'waiting', -- 'waiting' | 'matched' | 'cancelled'
+  status text not null default 'waiting', -- 'waiting' | 'matched' | 'cancelled' | 'expired'
   room_code text,
   player_id text,
   side text,
@@ -28,12 +34,135 @@ create table if not exists public.rst_matchmaking_queue (
 create index if not exists idx_rst_queue_waiting on public.rst_matchmaking_queue (status, last_seen_at);
 create index if not exists idx_rst_queue_client on public.rst_matchmaking_queue (client_id, status);
 
--- Strict Row-Level Security: lock down direct browser/anon access.
--- Only backend serverless functions using SUPABASE_SERVICE_ROLE_KEY may access these tables.
 alter table public.rst_rooms enable row level security;
 alter table public.rst_matchmaking_queue enable row level security;
 
--- Atomic random matchmaking RPC using transaction advisory lock + SKIP LOCKED.
+create or replace function private.rst_is_authorized(p_secret text)
+returns boolean
+language plpgsql
+security definer
+set search_path = private, pg_temp
+as $$
+declare
+  v_expected text;
+begin
+  if coalesce(current_setting('request.jwt.claim.role', true), '') = 'service_role'
+     or coalesce((nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'role'), '') = 'service_role' then
+    return true;
+  end if;
+
+  if coalesce(length(p_secret), 0) < 24 then
+    return false;
+  end if;
+
+  select val into v_expected from private.app_secrets where key = 'rpc_secret';
+  return v_expected is not null and p_secret = v_expected;
+end;
+$$;
+
+create or replace function public.rst_create_room(
+  p_room_code text,
+  p_map_id text,
+  p_status text,
+  p_state_json jsonb,
+  p_secret text default ''
+)
+returns boolean
+language plpgsql
+security definer
+set search_path = public, private, pg_temp
+as $$
+begin
+  if not private.rst_is_authorized(p_secret) then
+    raise exception 'unauthorized' using errcode = '42501';
+  end if;
+
+  insert into public.rst_rooms (room_code, map_id, status, state_json, updated_at, expires_at)
+  values (
+    upper(trim(p_room_code)),
+    p_map_id,
+    p_status,
+    p_state_json,
+    now(),
+    now() + interval '4 hours'
+  )
+  on conflict (room_code) do update
+    set map_id = excluded.map_id,
+        status = excluded.status,
+        state_json = excluded.state_json,
+        updated_at = excluded.updated_at,
+        expires_at = excluded.expires_at
+    where public.rst_rooms.expires_at < now();
+
+  return found;
+end;
+$$;
+
+create or replace function public.rst_get_room(
+  p_room_code text,
+  p_secret text default ''
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, private, pg_temp
+as $$
+declare
+  v_row record;
+begin
+  if not private.rst_is_authorized(p_secret) then
+    raise exception 'unauthorized' using errcode = '42501';
+  end if;
+
+  select state_json, updated_at
+  into v_row
+  from public.rst_rooms
+  where room_code = upper(trim(p_room_code))
+    and expires_at >= now()
+  limit 1;
+
+  if not found then
+    return null;
+  end if;
+
+  return jsonb_build_object(
+    'state_json', v_row.state_json,
+    'updated_at', v_row.updated_at
+  );
+end;
+$$;
+
+create or replace function public.rst_save_room(
+  p_room_code text,
+  p_prev_updated_at timestamptz,
+  p_map_id text,
+  p_status text,
+  p_state_json jsonb,
+  p_secret text default ''
+)
+returns boolean
+language plpgsql
+security definer
+set search_path = public, private, pg_temp
+as $$
+begin
+  if not private.rst_is_authorized(p_secret) then
+    raise exception 'unauthorized' using errcode = '42501';
+  end if;
+
+  update public.rst_rooms
+  set map_id = p_map_id,
+      status = p_status,
+      state_json = p_state_json,
+      updated_at = now(),
+      expires_at = now() + interval '4 hours'
+  where room_code = upper(trim(p_room_code))
+    and updated_at = p_prev_updated_at;
+
+  return found;
+end;
+$$;
+
 create or replace function public.rst_matchmake_enqueue(
   p_queue_id text,
   p_client_id text,
@@ -43,27 +172,32 @@ create or replace function public.rst_matchmake_enqueue(
   p_room_code text,
   p_west_player_id text,
   p_east_player_id text,
-  p_initial_room_state jsonb
+  p_initial_room_state jsonb,
+  p_secret text default ''
 )
 returns jsonb
 language plpgsql
 security definer
+set search_path = public, private, pg_temp
 as $$
 declare
   v_partner record;
   v_existing record;
   v_clean_client text := coalesce(nullif(trim(p_client_id), ''), p_queue_id);
+  v_chosen_map text;
 begin
+  if not private.rst_is_authorized(p_secret) then
+    raise exception 'unauthorized' using errcode = '42501';
+  end if;
+
   perform pg_advisory_xact_lock(hashtext('rst_matchmake_global'));
 
-  -- Prune expired waiting entries (>25s without heartbeat) & old finished entries
-  delete from public.rst_matchmaking_queue
-  where (status = 'waiting' and last_seen_at < now() - interval '25 seconds')
-     or (status <> 'waiting' and last_seen_at < now() - interval '15 minutes');
+  -- Mark stale waiting rows expired instead of deleting
+  update public.rst_matchmaking_queue
+  set status = 'expired'
+  where status = 'waiting'
+    and last_seen_at < now() - interval '25 seconds';
 
-  delete from public.rst_rooms where expires_at < now();
-
-  -- Guard against one participant receiving multiple simultaneous matches
   if not p_allow_self and v_clean_client <> '' then
     select * into v_existing
     from public.rst_matchmaking_queue
@@ -84,12 +218,11 @@ begin
       );
     end if;
 
-    -- Replace any prior waiting entry for this same client_id
-    delete from public.rst_matchmaking_queue
+    update public.rst_matchmaking_queue
+    set status = 'replaced'
     where client_id = v_clean_client and status = 'waiting';
   end if;
 
-  -- Pick an eligible waiting participant uniformly at random
   select * into v_partner
   from public.rst_matchmaking_queue
   where status = 'waiting'
@@ -100,14 +233,20 @@ begin
   for update skip locked;
 
   if found then
+    v_chosen_map := coalesce(nullif(v_partner.map_id, ''), p_map_id);
+
     insert into public.rst_rooms (room_code, map_id, status, state_json, updated_at, expires_at)
     values (
       p_room_code,
-      coalesce(nullif(v_partner.map_id, ''), p_map_id),
+      v_chosen_map,
       'playing',
       jsonb_set(
         jsonb_set(
-          p_initial_room_state,
+          jsonb_set(
+            p_initial_room_state,
+            '{map_id}',
+            to_jsonb(v_chosen_map)
+          ),
           '{west,codename}',
           to_jsonb(v_partner.codename)
         ),
@@ -154,5 +293,65 @@ begin
     'queue_id', p_queue_id,
     'codename', p_codename
   );
+end;
+$$;
+
+create or replace function public.rst_matchmake_status(
+  p_queue_id text,
+  p_secret text default ''
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, private, pg_temp
+as $$
+declare
+  v_row record;
+begin
+  if not private.rst_is_authorized(p_secret) then
+    raise exception 'unauthorized' using errcode = '42501';
+  end if;
+
+  update public.rst_matchmaking_queue
+  set last_seen_at = now()
+  where queue_id = p_queue_id
+  returning * into v_row;
+
+  if not found then
+    return jsonb_build_object('status', 'expired', 'queue_id', p_queue_id);
+  end if;
+
+  return jsonb_build_object(
+    'status', v_row.status,
+    'queue_id', v_row.queue_id,
+    'room_code', v_row.room_code,
+    'player_id', v_row.player_id,
+    'side', v_row.side,
+    'codename', v_row.codename
+  );
+end;
+$$;
+
+create or replace function public.rst_matchmake_cancel(
+  p_queue_id text,
+  p_secret text default ''
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, private, pg_temp
+as $$
+begin
+  if not private.rst_is_authorized(p_secret) then
+    raise exception 'unauthorized' using errcode = '42501';
+  end if;
+
+  update public.rst_matchmaking_queue
+  set status = 'cancelled',
+      last_seen_at = now()
+  where queue_id = p_queue_id
+    and status = 'waiting';
+
+  return jsonb_build_object('status', 'cancelled', 'queue_id', p_queue_id);
 end;
 $$;

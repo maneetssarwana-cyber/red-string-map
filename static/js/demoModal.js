@@ -20,8 +20,8 @@ export function openInteractiveDemo({ onStartRealMatch }) {
       const showPins = step === 3 || step === 4;
       return `
         <svg class="demo-mini-svg" viewBox="0 0 480 230" role="img" aria-label="Interactive demo map">
-          <image href="/static/assets/map_west_parchment.png" x="10" y="10" width="228" height="210" preserveAspectRatio="none" />
-          <image href="/static/assets/map_east_parchment.png" x="242" y="10" width="228" height="210" preserveAspectRatio="none" opacity="${
+          <image href="/static/assets/map_west_parchment.webp" x="10" y="10" width="228" height="210" preserveAspectRatio="none" />
+          <image href="/static/assets/map_east_parchment.webp" x="242" y="10" width="228" height="210" preserveAspectRatio="none" opacity="${
             step === 4 ? "1" : "0.28"
           }" />
           <line x1="240" y1="12" x2="240" y2="218" stroke="rgba(196,155,75,0.45)" stroke-dasharray="5 5" stroke-width="1.4" />

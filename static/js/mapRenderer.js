@@ -232,8 +232,8 @@ export function renderMapSvg(state, activeLandmarkId, revealedIds = []) {
   if (isSolved) {
     const full = state.revealed_full_map;
     parchmentLayer = `
-      <image href="/static/assets/map_west_parchment.png" x="14" y="14" width="398" height="472" preserveAspectRatio="none" />
-      <image href="/static/assets/map_east_parchment.png" x="394" y="14" width="392" height="472" preserveAspectRatio="none" />
+      <image href="/static/assets/map_west_parchment.webp" x="14" y="14" width="398" height="472" preserveAspectRatio="none" />
+      <image href="/static/assets/map_east_parchment.webp" x="394" y="14" width="392" height="472" preserveAspectRatio="none" />
       <rect x="14" y="14" width="772" height="472" fill="${mapTintOverlay}" pointer-events="none" />
     `;
     featuresMarkup = renderFeatures(full.west_features) + renderFeatures(full.east_features);
@@ -243,7 +243,7 @@ export function renderMapSvg(state, activeLandmarkId, revealedIds = []) {
     startsMarkup = renderStartPoint(full.west_start, "west") + renderStartPoint(full.east_start, "east");
   } else if (side === "west") {
     parchmentLayer = `
-      <image href="/static/assets/map_west_parchment.png" x="12" y="14" width="406" height="472" preserveAspectRatio="none" />
+      <image href="/static/assets/map_west_parchment.webp" x="12" y="14" width="406" height="472" preserveAspectRatio="none" />
       <rect x="12" y="14" width="406" height="472" fill="${mapTintOverlay}" pointer-events="none" />
     `;
     featuresMarkup = renderFeatures(state.my_half.features);
@@ -257,7 +257,7 @@ export function renderMapSvg(state, activeLandmarkId, revealedIds = []) {
     startsMarkup = renderStartPoint(state.my_half.start_point, "west");
   } else {
     parchmentLayer = `
-      <image href="/static/assets/map_east_parchment.png" x="382" y="14" width="406" height="472" preserveAspectRatio="none" />
+      <image href="/static/assets/map_east_parchment.webp" x="382" y="14" width="406" height="472" preserveAspectRatio="none" />
       <rect x="382" y="14" width="406" height="472" fill="${mapTintOverlay}" pointer-events="none" />
     `;
     featuresMarkup = renderFeatures(state.my_half.features);

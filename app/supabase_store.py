@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import secrets
 import time
-from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -23,12 +22,21 @@ from app.room_manager import (
 
 
 def is_supabase_configured() -> bool:
-    """Return True when Supabase server credentials are configured in env vars."""
-    return bool(os.getenv("SUPABASE_URL") and os.getenv("SUPABASE_SERVICE_ROLE_KEY"))
+    """Return True when Supabase URL and service-role or RPC secret credentials exist."""
+    url = os.getenv("SUPABASE_URL", "").strip()
+    if not url:
+        return False
+    if os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip():
+        return True
+    api_key = (
+        os.getenv("SUPABASE_ANON_KEY") or os.getenv("SUPABASE_PUBLISHABLE_KEY") or ""
+    ).strip()
+    rpc_secret = os.getenv("SUPABASE_RPC_SECRET", "").strip()
+    return bool(api_key and rpc_secret)
 
 
 class SupabaseStore:
-    """Stateless async client backed by Supabase PostgREST & PostgreSQL RPCs."""
+    """Stateless async client backed by Supabase PostgREST RPCs."""
 
     def __init__(self, helper: RoomManager) -> None:
         self.helper = helper
@@ -36,51 +44,53 @@ class SupabaseStore:
     def _base_url(self) -> str:
         return os.environ["SUPABASE_URL"].rstrip("/")
 
-    def _headers(self, prefer: str | None = None) -> dict[str, str]:
-        key = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
+    def _api_key(self) -> str:
+        return (
+            os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+            or os.getenv("SUPABASE_ANON_KEY")
+            or os.getenv("SUPABASE_PUBLISHABLE_KEY")
+            or ""
+        ).strip()
+
+    def _headers(self) -> dict[str, str]:
+        key = self._api_key()
         headers = {
             "apikey": key,
-            "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",
         }
-        if prefer:
-            headers["Prefer"] = prefer
+        if key.count(".") == 2:
+            headers["Authorization"] = f"Bearer {key}"
         return headers
+
+    async def _rpc(self, fn_name: str, payload: dict[str, Any]) -> Any:
+        body = {**payload, "p_secret": os.getenv("SUPABASE_RPC_SECRET", "")}
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            res = await client.post(
+                f"{self._base_url()}/rest/v1/rpc/{fn_name}",
+                headers=self._headers(),
+                json=body,
+            )
+            res.raise_for_status()
+            return res.json()
 
     async def _fetch_room_row(self, code: str) -> tuple[GameRoom, str]:
         clean_code = code.strip().upper()
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            res = await client.get(
-                f"{self._base_url()}/rest/v1/rst_rooms",
-                headers=self._headers(),
-                params={"room_code": f"eq.{clean_code}", "select": "state_json,updated_at"},
-            )
-            res.raise_for_status()
-            rows = res.json()
-        if not rows:
+        data = await self._rpc("rst_get_room", {"p_room_code": clean_code})
+        if not data or not isinstance(data, dict):
             raise RoomError(f"Room '{clean_code}' was not found or has expired.")
-        row = rows[0]
-        return GameRoom.from_dict(row["state_json"]), str(row["updated_at"])
+        return GameRoom.from_dict(data["state_json"]), str(data["updated_at"])
 
     async def _save_room_row(self, room: GameRoom, prev_updated_at: str) -> bool:
-        now_iso = datetime.now(UTC).isoformat()
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            res = await client.patch(
-                f"{self._base_url()}/rest/v1/rst_rooms",
-                headers=self._headers("return=representation"),
-                params={
-                    "room_code": f"eq.{room.room_code}",
-                    "updated_at": f"eq.{prev_updated_at}",
-                },
-                json={
-                    "map_id": room.map_id,
-                    "status": room.status,
-                    "state_json": room.to_dict(),
-                    "updated_at": now_iso,
-                },
-            )
-            res.raise_for_status()
-            updated = res.json()
+        updated = await self._rpc(
+            "rst_save_room",
+            {
+                "p_room_code": room.room_code,
+                "p_prev_updated_at": prev_updated_at,
+                "p_map_id": room.map_id,
+                "p_status": room.status,
+                "p_state_json": room.to_dict(),
+            },
+        )
         return bool(updated)
 
     async def create_room(
@@ -99,21 +109,17 @@ class SupabaseStore:
                 f"{clean_name} opened the West half of {get_map(map_id).title}. "
                 "Waiting for a stranger to bring the East half."
             )
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                res = await client.post(
-                    f"{self._base_url()}/rest/v1/rst_rooms",
-                    headers=self._headers("return=minimal"),
-                    json={
-                        "room_code": code,
-                        "map_id": map_id,
-                        "status": room.status,
-                        "state_json": room.to_dict(),
-                    },
-                )
-            if res.status_code in (200, 201):
+            created = await self._rpc(
+                "rst_create_room",
+                {
+                    "p_room_code": code,
+                    "p_map_id": map_id,
+                    "p_status": room.status,
+                    "p_state_json": room.to_dict(),
+                },
+            )
+            if bool(created):
                 return room, player
-            if res.status_code != 409:
-                res.raise_for_status()
         raise RoomError("Could not allocate a unique room code. Please retry.")
 
     async def join_room(
@@ -195,7 +201,6 @@ class SupabaseStore:
         west_pid = secrets.token_urlsafe(12)
         east_pid = secrets.token_urlsafe(12)
 
-        # Build canonical initial state template for atomic Postgres room creation
         now = time.time()
         template_room = GameRoom(
             room_code=room_code,
@@ -210,55 +215,32 @@ class SupabaseStore:
             "Both halves connected! Compare your clues to find the meeting point."
         )
 
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            res = await client.post(
-                f"{self._base_url()}/rest/v1/rpc/rst_matchmake_enqueue",
-                headers=self._headers(),
-                json={
-                    "p_queue_id": queue_id,
-                    "p_client_id": client_id.strip()[:64],
-                    "p_codename": clean_name,
-                    "p_map_id": map_id,
-                    "p_allow_self": allow_self,
-                    "p_room_code": room_code,
-                    "p_west_player_id": west_pid,
-                    "p_east_player_id": east_pid,
-                    "p_initial_room_state": template_room.to_dict(),
-                },
-            )
-            res.raise_for_status()
-            data: dict[str, Any] = res.json()
-            return data
+        data = await self._rpc(
+            "rst_matchmake_enqueue",
+            {
+                "p_queue_id": queue_id,
+                "p_client_id": client_id.strip()[:64],
+                "p_codename": clean_name,
+                "p_map_id": map_id,
+                "p_allow_self": allow_self,
+                "p_room_code": room_code,
+                "p_west_player_id": west_pid,
+                "p_east_player_id": east_pid,
+                "p_initial_room_state": template_room.to_dict(),
+            },
+        )
+        if not isinstance(data, dict):
+            raise RoomError("Unexpected matchmaking response.")
+        return data
 
     async def matchmake_status(self, queue_id: str) -> dict[str, Any]:
-        now_iso = datetime.now(UTC).isoformat()
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            res = await client.patch(
-                f"{self._base_url()}/rest/v1/rst_matchmaking_queue",
-                headers=self._headers("return=representation"),
-                params={"queue_id": f"eq.{queue_id}"},
-                json={"last_seen_at": now_iso},
-            )
-            res.raise_for_status()
-            rows = res.json()
-        if not rows:
+        data = await self._rpc("rst_matchmake_status", {"p_queue_id": queue_id})
+        if not isinstance(data, dict):
             return {"status": "expired", "queue_id": queue_id}
-        row = rows[0]
-        return {
-            "status": row["status"],
-            "queue_id": row["queue_id"],
-            "room_code": row.get("room_code"),
-            "player_id": row.get("player_id"),
-            "side": row.get("side"),
-            "codename": row.get("codename"),
-        }
+        return data
 
     async def matchmake_cancel(self, queue_id: str) -> dict[str, Any]:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            res = await client.delete(
-                f"{self._base_url()}/rest/v1/rst_matchmaking_queue",
-                headers=self._headers("return=representation"),
-                params={"queue_id": f"eq.{queue_id}", "status": "eq.waiting"},
-            )
-            res.raise_for_status()
-        return {"status": "cancelled", "queue_id": queue_id}
+        data = await self._rpc("rst_matchmake_cancel", {"p_queue_id": queue_id})
+        if not isinstance(data, dict):
+            return {"status": "cancelled", "queue_id": queue_id}
+        return data

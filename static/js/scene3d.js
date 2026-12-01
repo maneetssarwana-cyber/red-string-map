@@ -1,4 +1,10 @@
-import * as THREE from "/static/vendor/three.module.min.js";
+let THREE = null;
+
+async function loadThree() {
+  if (THREE) return THREE;
+  THREE = await import("https://cdn.jsdelivr.net/npm/three@0.172.0/build/three.module.min.js");
+  return THREE;
+}
 
 /**
  * Persistent Three.js WebGL stage for the Dark Academia x Vintage Cartography landing experience.
@@ -18,9 +24,18 @@ class CartographyStage {
     this.scrollTriggers = [];
 
     if (!this.canvas) return;
+    this._boot();
+  }
+
+  async _boot() {
     try {
+      await loadThree();
       this._initThree();
       this.ready = true;
+      this.setMode(this.mode);
+      if (this.mode === "lobby") {
+        this.setupLandingScroll();
+      }
     } catch {
       this.ready = false;
     }
@@ -82,7 +97,7 @@ class CartographyStage {
       return geo;
     };
 
-    const westTex = loader.load("/static/assets/map_west_parchment.png");
+    const westTex = loader.load("/static/assets/map_west_parchment.webp");
     westTex.colorSpace = THREE.SRGBColorSpace;
     this.westMat = new THREE.MeshStandardMaterial({
       map: westTex,
@@ -98,7 +113,7 @@ class CartographyStage {
     this.westMesh.rotation.set(0.06, 0.22, 0.03);
     this.worldGroup.add(this.westMesh);
 
-    const eastTex = loader.load("/static/assets/map_east_parchment.png");
+    const eastTex = loader.load("/static/assets/map_east_parchment.webp");
     eastTex.colorSpace = THREE.SRGBColorSpace;
     this.eastMat = new THREE.MeshStandardMaterial({
       map: eastTex,
