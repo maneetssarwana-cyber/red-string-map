@@ -7,6 +7,7 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import WebSocket
 
@@ -82,6 +83,26 @@ class PlayerSlot:
     codename: str
     websocket: WebSocket | None = None
     discovered_landmark_ids: list[str] = field(default_factory=list)
+    last_seen: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "player_id": self.player_id,
+            "side": self.side,
+            "codename": self.codename,
+            "discovered_landmark_ids": list(self.discovered_landmark_ids),
+            "last_seen": self.last_seen,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PlayerSlot:
+        return cls(
+            player_id=str(data["player_id"]),
+            side=data["side"],
+            codename=str(data["codename"]),
+            discovered_landmark_ids=list(data.get("discovered_landmark_ids", [])),
+            last_seen=float(data.get("last_seen", time.time())),
+        )
 
 
 @dataclass
@@ -105,11 +126,58 @@ class GameRoom:
     shared_notes: list[SharedNote] = field(default_factory=list)
     pings: list[MapPing] = field(default_factory=list)
     chat: list[ChatMessage] = field(default_factory=list)
-    last_activity_at: float = field(default_factory=time.monotonic)
+    last_activity_at: float = field(default_factory=time.time)
 
     def touch(self) -> None:
         """Record activity timestamp for TTL cleanup."""
-        self.last_activity_at = time.monotonic()
+        self.last_activity_at = time.time()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "room_code": self.room_code,
+            "map_id": self.map_id,
+            "west": self.west.to_dict() if self.west else None,
+            "east": self.east.to_dict() if self.east else None,
+            "status": self.status,
+            "stage": self.stage,
+            "started_at": self.started_at,
+            "solved_elapsed_seconds": self.solved_elapsed_seconds,
+            "penalty_seconds": self.penalty_seconds,
+            "hints_used": list(self.hints_used),
+            "revealed_hints": {str(k): v for k, v in self.revealed_hints.items()},
+            "unlocked_rewards": list(self.unlocked_rewards),
+            "lock_slots": self.lock_slots.model_dump(),
+            "seam_selections": self.seam_selections.model_dump(),
+            "shared_notes": [n.model_dump() for n in self.shared_notes],
+            "pings": [p.model_dump() for p in self.pings],
+            "chat": [c.model_dump() for c in self.chat],
+            "last_activity_at": self.last_activity_at,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> GameRoom:
+        hints_raw = data.get("revealed_hints", {})
+        revealed_hints = {int(k): str(v) for k, v in hints_raw.items()}
+        return cls(
+            room_code=str(data["room_code"]),
+            map_id=data["map_id"],
+            west=PlayerSlot.from_dict(data["west"]) if data.get("west") else None,
+            east=PlayerSlot.from_dict(data["east"]) if data.get("east") else None,
+            status=data.get("status", "waiting_for_partner"),
+            stage=int(data.get("stage", 1)),
+            started_at=data.get("started_at"),
+            solved_elapsed_seconds=data.get("solved_elapsed_seconds"),
+            penalty_seconds=int(data.get("penalty_seconds", 0)),
+            hints_used=[int(x) for x in data.get("hints_used", [])],
+            revealed_hints=revealed_hints,
+            unlocked_rewards=list(data.get("unlocked_rewards", [])),
+            lock_slots=LockSlotState.model_validate(data.get("lock_slots", {})),
+            seam_selections=SeamSelectionState.model_validate(data.get("seam_selections", {})),
+            shared_notes=[SharedNote.model_validate(n) for n in data.get("shared_notes", [])],
+            pings=[MapPing.model_validate(p) for p in data.get("pings", [])],
+            chat=[ChatMessage.model_validate(c) for c in data.get("chat", [])],
+            last_activity_at=float(data.get("last_activity_at", time.time())),
+        )
 
     def get_player_by_id(self, player_id: str) -> PlayerSlot | None:
         if self.west and self.west.player_id == player_id:
@@ -129,7 +197,7 @@ class GameRoom:
         elif self.started_at is None:
             elapsed = self.penalty_seconds
         else:
-            current = time.monotonic() if now is None else now
+            current = time.time() if now is None else now
             elapsed = max(0, int(current - self.started_at)) + self.penalty_seconds
         remaining = map_def.duration_seconds - elapsed
         return elapsed, remaining
@@ -153,7 +221,7 @@ class GameRoom:
             self.east.discovered_landmark_ids = []
         if self.west and self.east:
             self.status = "playing"
-            self.started_at = time.monotonic()
+            self.started_at = time.time()
         else:
             self.status = "waiting_for_partner"
             self.started_at = None
@@ -185,6 +253,21 @@ class QueueEntry:
     client_id: str = ""
 
 
+@dataclass
+class HttpQueueEntry:
+    """A traveler polling the HTTP random matchmaking pool."""
+
+    queue_id: str
+    client_id: str
+    codename: str
+    map_id: MapId
+    status: str = "waiting"  # "waiting" | "matched" | "cancelled"
+    room_code: str | None = None
+    player_id: str | None = None
+    side: Side | None = None
+    last_seen: float = field(default_factory=time.time)
+
+
 class RoomError(Exception):
     """Domain error for invalid room operations."""
 
@@ -195,6 +278,7 @@ class RoomManager:
     def __init__(self) -> None:
         self.rooms: dict[str, GameRoom] = {}
         self.queue: list[QueueEntry] = []
+        self.http_queue: dict[str, HttpQueueEntry] = {}
         self.queue_lock: asyncio.Lock = asyncio.Lock()
 
     def pick_random_match(self, eligible: list[QueueEntry]) -> QueueEntry:
@@ -208,13 +292,16 @@ class RoomManager:
         now: float | None = None,
     ) -> int:
         """Remove abandoned or long-finished rooms from memory and return pruned count."""
-        current = time.monotonic() if now is None else now
+        current = time.time() if now is None else now
         to_delete: list[str] = []
         for code, room in self.rooms.items():
-            both_disconnected = (
-                (room.west is None or room.west.websocket is None)
-                and (room.east is None or room.east.websocket is None)
+            w_inactive = room.west is None or (
+                room.west.websocket is None and (current - room.west.last_seen) > 30.0
             )
+            e_inactive = room.east is None or (
+                room.east.websocket is None and (current - room.east.last_seen) > 30.0
+            )
+            both_disconnected = w_inactive and e_inactive
             age = current - room.last_activity_at
             if (both_disconnected and age > idle_abandoned_s) or (
                 room.status == "solved" and age > idle_solved_s
@@ -277,13 +364,179 @@ class RoomManager:
 
         if room.west and room.east and room.status == "waiting_for_partner":
             room.status = "playing"
-            room.started_at = time.monotonic()
+            room.started_at = time.time()
             room.add_system_chat(
                 f"{clean_name} joined with the East half. "
                 "Combine your clues to find the meeting point."
             )
         room.touch()
         return room, player
+
+    def apply_action(
+        self, room: GameRoom, player: PlayerSlot, action: str, payload: dict[str, Any]
+    ) -> None:
+        """Apply a player action to a GameRoom uniformly across WS, HTTP, and Supabase."""
+        from app.maps_data import MAPS
+
+        player.last_seen = time.time()
+        room.touch()
+        if action == "discover_landmark":
+            self.handle_discover_landmark(room, player, str(payload.get("landmark_id", "")))
+        elif action == "slot_token":
+            self.handle_slot_token(room, player, str(payload.get("token_id", "")))
+        elif action == "unslot_token":
+            self.handle_unslot_token(room, player)
+        elif action == "select_seam":
+            self.handle_select_seam(room, player, str(payload.get("seam_id", "")))
+        elif action == "request_hint":
+            self.handle_request_hint(room, player)
+        elif action == "share_clue_note":
+            self.handle_share_clue_note(room, player, str(payload.get("clue_id", "")))
+        elif action == "ping_map":
+            x = float(payload.get("x", 400.0))
+            y = float(payload.get("y", 250.0))
+            label = str(payload.get("label", "Ping"))
+            self.handle_ping_map(room, player, x, y, label)
+        elif action == "send_chat":
+            self.handle_chat(room, player, str(payload.get("text", "")))
+        elif action == "switch_map":
+            new_map_id = str(payload.get("map_id", ""))
+            if new_map_id in MAPS:
+                room.reset_for_map(new_map_id, player.codename)
+
+    async def http_matchmake_enqueue(
+        self,
+        codename: str | None,
+        map_id: MapId,
+        client_id: str,
+        allow_self: bool,
+    ) -> dict[str, Any]:
+        """Atomic HTTP random matchmaking for local mode and parity with Supabase RPC."""
+        clean_name = (codename or "").strip()[:28] or generate_codename()
+        clean_cid = client_id.strip()[:64] or secrets.token_urlsafe(8)
+        now = time.time()
+
+        async with self.queue_lock:
+            # Prune expired waiting entries (>25s) and old matched entries (>15m)
+            expired_keys = [
+                qid
+                for qid, q in self.http_queue.items()
+                if (q.status == "waiting" and (now - q.last_seen) > 25.0)
+                or (q.status != "waiting" and (now - q.last_seen) > 900.0)
+            ]
+            for qid in expired_keys:
+                del self.http_queue[qid]
+
+            # Prevent simultaneous duplicate matches for the same client_id
+            if not allow_self:
+                for q in self.http_queue.values():
+                    if (
+                        q.client_id == clean_cid
+                        and q.status == "matched"
+                        and (now - q.last_seen) < 30.0
+                    ):
+                        return {
+                            "status": "matched",
+                            "queue_id": q.queue_id,
+                            "room_code": q.room_code,
+                            "player_id": q.player_id,
+                            "side": q.side,
+                            "codename": q.codename,
+                        }
+                for qid in [
+                    k
+                    for k, v in self.http_queue.items()
+                    if v.client_id == clean_cid and v.status == "waiting"
+                ]:
+                    del self.http_queue[qid]
+
+            eligible = [
+                q
+                for q in self.http_queue.values()
+                if q.status == "waiting"
+                and (now - q.last_seen) <= 25.0
+                and (allow_self or q.client_id != clean_cid)
+            ]
+
+            qid = secrets.token_urlsafe(10)
+            if eligible:
+                partner = secrets.choice(eligible)
+                room, west_p = self.create_room(map_id=partner.map_id, codename=partner.codename)
+                _, east_p = self.join_room(room_code=room.room_code, codename=clean_name)
+
+                partner.status = "matched"
+                partner.room_code = room.room_code
+                partner.player_id = west_p.player_id
+                partner.side = "west"
+                partner.last_seen = now
+
+                self.http_queue[qid] = HttpQueueEntry(
+                    queue_id=qid,
+                    client_id=clean_cid,
+                    codename=east_p.codename,
+                    map_id=room.map_id,
+                    status="matched",
+                    room_code=room.room_code,
+                    player_id=east_p.player_id,
+                    side="east",
+                    last_seen=now,
+                )
+                return {
+                    "status": "matched",
+                    "queue_id": qid,
+                    "room_code": room.room_code,
+                    "player_id": east_p.player_id,
+                    "side": "east",
+                    "codename": east_p.codename,
+                }
+
+            entry = HttpQueueEntry(
+                queue_id=qid,
+                client_id=clean_cid,
+                codename=clean_name,
+                map_id=map_id,
+                status="waiting",
+                last_seen=now,
+            )
+            self.http_queue[qid] = entry
+            return {
+                "status": "waiting",
+                "queue_id": qid,
+                "codename": clean_name,
+                "queue_size": sum(1 for q in self.http_queue.values() if q.status == "waiting"),
+            }
+
+    async def http_matchmake_status(self, queue_id: str) -> dict[str, Any]:
+        async with self.queue_lock:
+            entry = self.http_queue.get(queue_id)
+            if entry is None:
+                return {"status": "expired", "queue_id": queue_id}
+            entry.last_seen = time.time()
+            return {
+                "status": entry.status,
+                "queue_id": entry.queue_id,
+                "room_code": entry.room_code,
+                "player_id": entry.player_id,
+                "side": entry.side,
+                "codename": entry.codename,
+            }
+
+    async def http_matchmake_cancel(self, queue_id: str) -> dict[str, Any]:
+        async with self.queue_lock:
+            entry = self.http_queue.get(queue_id)
+            if entry and entry.status == "waiting":
+                del self.http_queue[queue_id]
+                return {"status": "cancelled", "queue_id": queue_id}
+            if entry and entry.status == "matched":
+                return {
+                    "status": "matched",
+                    "queue_id": entry.queue_id,
+                    "room_code": entry.room_code,
+                    "player_id": entry.player_id,
+                    "side": entry.side,
+                    "codename": entry.codename,
+                }
+            return {"status": "cancelled", "queue_id": queue_id}
 
     def handle_discover_landmark(
         self, room: GameRoom, player: PlayerSlot, landmark_id: str
@@ -560,7 +813,10 @@ class RoomManager:
             my_side=player.side,
             my_codename=player.codename,
             partner_codename=partner.codename if partner else None,
-            partner_connected=bool(partner and partner.websocket is not None),
+            partner_connected=bool(
+                partner
+                and (partner.websocket is not None or (time.time() - partner.last_seen) < 12.0)
+            ),
             map_meta=summary,
             available_maps=list_map_summaries(),
             stage=stage_literal,  # type: ignore[arg-type]

@@ -1,24 +1,27 @@
-"""FastAPI application with REST room setup, WebSocket gameplay, and stranger matchmaking."""
+"""FastAPI application supporting both Vercel serverless HTTP sync and local WebSockets."""
 
 from __future__ import annotations
 
 import asyncio
+import time
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from app.maps_data import MAPS, list_map_summaries
-from app.models import MapId, MapSummary
+from app.models import MapId, MapSummary, RoomView
 from app.room_manager import GameRoom, QueueEntry, RoomError, RoomManager
+from app.supabase_store import SupabaseStore, is_supabase_configured
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
 manager = RoomManager()
+sb_store = SupabaseStore(manager)
 
 
 class CreateRoomRequest(BaseModel):
@@ -37,6 +40,23 @@ class RoomCredentialsResponse(BaseModel):
     player_id: str
     side: str
     codename: str
+
+
+class MatchmakeEnqueueRequest(BaseModel):
+    map_id: MapId = "crimson_harbor"
+    codename: str | None = None
+    client_id: str = ""
+    allow_self: bool = False
+
+
+class MatchmakeQueueRequest(BaseModel):
+    queue_id: str
+
+
+class RoomActionRequest(BaseModel):
+    player_id: str
+    action: str
+    payload: dict[str, Any] = {}
 
 
 async def broadcast_room(room: GameRoom) -> None:
@@ -99,12 +119,22 @@ async def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
 
 
+@app.get("/room/{room_code}")
+async def room_page(room_code: str) -> FileResponse:
+    """Serve the SPA directly for shareable /room/ROOM_ID URLs and QR codes."""
+    _ = room_code
+    return FileResponse(STATIC_DIR / "index.html")
+
+
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
+    supabase_on = is_supabase_configured()
     return {
         "status": "ok",
+        "backend": "supabase" if supabase_on else "memory",
+        "realtime_mode": "http" if supabase_on else "hybrid",
         "active_rooms": len(manager.rooms),
-        "queue_size": len(manager.queue),
+        "queue_size": len(manager.queue) + len(manager.http_queue),
     }
 
 
@@ -115,7 +145,13 @@ async def get_maps() -> list[MapSummary]:
 
 @app.post("/api/rooms", response_model=RoomCredentialsResponse)
 async def create_room(body: CreateRoomRequest) -> RoomCredentialsResponse:
-    room, player = manager.create_room(map_id=body.map_id, codename=body.codename)
+    if is_supabase_configured():
+        try:
+            room, player = await sb_store.create_room(map_id=body.map_id, codename=body.codename)
+        except RoomError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    else:
+        room, player = manager.create_room(map_id=body.map_id, codename=body.codename)
     return RoomCredentialsResponse(
         room_code=room.room_code,
         player_id=player.player_id,
@@ -127,9 +163,15 @@ async def create_room(body: CreateRoomRequest) -> RoomCredentialsResponse:
 @app.post("/api/rooms/join", response_model=RoomCredentialsResponse)
 async def join_room(body: JoinRoomRequest) -> RoomCredentialsResponse:
     try:
-        room, player = manager.join_room(
-            room_code=body.room_code, codename=body.codename, player_id=body.player_id
-        )
+        if is_supabase_configured():
+            room, player = await sb_store.join_room(
+                room_code=body.room_code, codename=body.codename, player_id=body.player_id
+            )
+        else:
+            room, player = manager.join_room(
+                room_code=body.room_code, codename=body.codename, player_id=body.player_id
+            )
+            await broadcast_room(room)
     except RoomError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return RoomCredentialsResponse(
@@ -140,6 +182,79 @@ async def join_room(body: JoinRoomRequest) -> RoomCredentialsResponse:
     )
 
 
+@app.get("/api/rooms/{room_code}/state", response_model=RoomView)
+async def get_room_state(room_code: str, player_id: str = Query(...)) -> RoomView:
+    try:
+        if is_supabase_configured():
+            return await sb_store.get_room_view(room_code, player_id)
+        code = room_code.strip().upper()
+        room = manager.rooms.get(code)
+        if room is None:
+            raise RoomError(f"Room '{code}' was not found or has expired.")
+        player = room.get_player_by_id(player_id)
+        if player is None:
+            raise RoomError("Invalid player credentials for this room.")
+        player.last_seen = time.time()
+        return manager.build_player_view(room, player)
+    except RoomError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/rooms/{room_code}/action", response_model=RoomView)
+async def post_room_action(room_code: str, body: RoomActionRequest) -> RoomView:
+    try:
+        if is_supabase_configured():
+            return await sb_store.apply_room_action(
+                room_code=room_code,
+                player_id=body.player_id,
+                action=body.action,
+                payload=body.payload,
+            )
+        code = room_code.strip().upper()
+        room = manager.rooms.get(code)
+        if room is None:
+            raise RoomError(f"Room '{code}' was not found or has expired.")
+        player = room.get_player_by_id(body.player_id)
+        if player is None:
+            raise RoomError("Invalid player credentials for this room.")
+        manager.apply_action(room, player, body.action, body.payload)
+        await broadcast_room(room)
+        return manager.build_player_view(room, player)
+    except RoomError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/matchmake/enqueue")
+async def matchmake_enqueue(body: MatchmakeEnqueueRequest) -> dict[str, Any]:
+    if is_supabase_configured():
+        return await sb_store.matchmake_enqueue(
+            codename=body.codename,
+            map_id=body.map_id,
+            client_id=body.client_id,
+            allow_self=body.allow_self,
+        )
+    return await manager.http_matchmake_enqueue(
+        codename=body.codename,
+        map_id=body.map_id,
+        client_id=body.client_id,
+        allow_self=body.allow_self,
+    )
+
+
+@app.get("/api/matchmake/status")
+async def matchmake_status(queue_id: str = Query(...)) -> dict[str, Any]:
+    if is_supabase_configured():
+        return await sb_store.matchmake_status(queue_id)
+    return await manager.http_matchmake_status(queue_id)
+
+
+@app.post("/api/matchmake/cancel")
+async def matchmake_cancel(body: MatchmakeQueueRequest) -> dict[str, Any]:
+    if is_supabase_configured():
+        return await sb_store.matchmake_cancel(body.queue_id)
+    return await manager.http_matchmake_cancel(body.queue_id)
+
+
 @app.websocket("/ws/matchmake")
 async def ws_matchmake(
     websocket: WebSocket,
@@ -148,7 +263,7 @@ async def ws_matchmake(
     client_id: str = "",
     allow_self: bool = False,
 ) -> None:
-    """Pair two strangers uniformly at random from the live matchmaking pool."""
+    """Pair two strangers uniformly at random from the live WebSocket matchmaking pool."""
     await websocket.accept()
     clean_client_id = client_id.strip()[:64]
     entry = QueueEntry(
@@ -160,7 +275,6 @@ async def ws_matchmake(
 
     partner: QueueEntry | None = None
     async with manager.queue_lock:
-        # 1. Prune dead sockets and optionally replace stale duplicate from same client_id
         live_queue: list[QueueEntry] = []
         for candidate in manager.queue:
             try:
@@ -178,8 +292,6 @@ async def ws_matchmake(
             live_queue.append(candidate)
 
         manager.queue = live_queue
-
-        # 2. Filter eligible strangers (excluding self unless allow_self=True)
         eligible = [
             c
             for c in manager.queue
@@ -206,7 +318,7 @@ async def ws_matchmake(
         room, west_player = manager.create_room(
             map_id=chosen_map, codename=partner.codename
         )
-        _, east_player = manager.join_room(room_code=room.room_code, codename=entry.codename)
+        _, east_p = manager.join_room(room_code=room.room_code, codename=entry.codename)
 
         await partner.websocket.send_json(
             {
@@ -224,9 +336,9 @@ async def ws_matchmake(
                 "type": "matched",
                 "payload": {
                     "room_code": room.room_code,
-                    "player_id": east_player.player_id,
-                    "side": east_player.side,
-                    "codename": east_player.codename,
+                    "player_id": east_p.player_id,
+                    "side": east_p.side,
+                    "codename": east_p.codename,
                 },
             }
         )
@@ -245,7 +357,7 @@ async def ws_matchmake(
 
 @app.websocket("/ws/room/{room_code}/{player_id}")
 async def ws_room(websocket: WebSocket, room_code: str, player_id: str) -> None:
-    """Real-time asymmetric room channel for one player."""
+    """Real-time asymmetric room channel for local WebSocket mode."""
     code = room_code.strip().upper()
     room = manager.rooms.get(code)
     if room is None:
@@ -258,6 +370,7 @@ async def ws_room(websocket: WebSocket, room_code: str, player_id: str) -> None:
 
     await websocket.accept()
     player.websocket = websocket
+    player.last_seen = time.time()
     room.touch()
     await broadcast_room(room)
 
@@ -266,43 +379,14 @@ async def ws_room(websocket: WebSocket, room_code: str, player_id: str) -> None:
             raw: Any = await websocket.receive_json()
             if not isinstance(raw, dict):
                 continue
-            room.touch()
-            action = raw.get("action")
+            action = str(raw.get("action", ""))
             payload = raw.get("payload") or {}
             if not isinstance(payload, dict):
                 payload = {}
-
-            if action == "discover_landmark":
-                lm_id = str(payload.get("landmark_id", ""))
-                manager.handle_discover_landmark(room, player, lm_id)
-            elif action == "slot_token":
-                token_id = str(payload.get("token_id", ""))
-                manager.handle_slot_token(room, player, token_id)
-            elif action == "unslot_token":
-                manager.handle_unslot_token(room, player)
-            elif action == "select_seam":
-                seam_id = str(payload.get("seam_id", ""))
-                manager.handle_select_seam(room, player, seam_id)
-            elif action == "request_hint":
-                manager.handle_request_hint(room, player)
-            elif action == "share_clue_note":
-                clue_id = str(payload.get("clue_id", ""))
-                manager.handle_share_clue_note(room, player, clue_id)
-            elif action == "ping_map":
-                x = float(payload.get("x", 400.0))
-                y = float(payload.get("y", 250.0))
-                label = str(payload.get("label", "Ping"))
-                manager.handle_ping_map(room, player, x, y, label)
-            elif action == "send_chat":
-                text = str(payload.get("text", ""))
-                manager.handle_chat(room, player, text)
-            elif action == "switch_map":
-                new_map_id = str(payload.get("map_id", ""))
-                if new_map_id in MAPS:
-                    room.reset_for_map(new_map_id, player.codename)
-
+            manager.apply_action(room, player, action, payload)
             await broadcast_room(room)
     except WebSocketDisconnect:
         player.websocket = None
+        player.last_seen = time.time()
         room.touch()
         await broadcast_room(room)

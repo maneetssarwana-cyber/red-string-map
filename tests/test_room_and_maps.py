@@ -260,3 +260,156 @@ async def test_health_endpoint_reports_counts(live_base_url: str) -> None:
         assert body["status"] == "ok"
         assert "active_rooms" in body
         assert "queue_size" in body
+
+
+async def test_http_matchmaking_scenarios_and_room_urls(live_base_url: str) -> None:
+    """Covers Scenarios 1-10 for Vercel-compatible HTTP matchmaking and /room/ID links."""
+    manager.http_queue.clear()
+    async with httpx.AsyncClient(base_url=f"http://{live_base_url}") as client:
+        # Scenarios 1 & 2: Two users random match and receive same room
+        r1 = (
+            await client.post(
+                "/api/matchmake/enqueue",
+                json={"map_id": "crimson_harbor", "codename": "Laptop A", "client_id": "dev-a"},
+            )
+        ).json()
+        assert r1["status"] == "waiting"
+
+        r2 = (
+            await client.post(
+                "/api/matchmake/enqueue",
+                json={"map_id": "kyoto_lanterns", "codename": "Phone B", "client_id": "dev-b"},
+            )
+        ).json()
+        assert r2["status"] == "matched"
+        r1_poll = (
+            await client.get("/api/matchmake/status", params={"queue_id": r1["queue_id"]})
+        ).json()
+        assert r1_poll["status"] == "matched"
+        assert r1_poll["room_code"] == r2["room_code"]
+        assert {r1_poll["side"], r2["side"]} == {"west", "east"}
+
+        # Duplicate enqueue from same client_id does not create simultaneous second match
+        dup = (
+            await client.post(
+                "/api/matchmake/enqueue",
+                json={"map_id": "crimson_harbor", "codename": "Laptop A", "client_id": "dev-a"},
+            )
+        ).json()
+        assert dup["room_code"] == r1_poll["room_code"]
+
+        # Scenario 3: Three users enter matchmaking -> 2 match, 1 waits
+        u1 = (
+            await client.post("/api/matchmake/enqueue", json={"client_id": "u1"})
+        ).json()
+        u2 = (
+            await client.post("/api/matchmake/enqueue", json={"client_id": "u2"})
+        ).json()
+        u3 = (
+            await client.post("/api/matchmake/enqueue", json={"client_id": "u3"})
+        ).json()
+        assert u1["status"] == "waiting"
+        assert u2["status"] == "matched"
+        assert u3["status"] == "waiting"
+
+        # Scenario 4: User 3 cancels while waiting -> u4 waits instead of matching u3
+        canc = (
+            await client.post("/api/matchmake/cancel", json={"queue_id": u3["queue_id"]})
+        ).json()
+        assert canc["status"] == "cancelled"
+        u4 = (
+            await client.post("/api/matchmake/enqueue", json={"client_id": "u4"})
+        ).json()
+        assert u4["status"] == "waiting"
+
+        # Scenario 5: Disconnected/expired waiter (>25s) is pruned cleanly
+        manager.http_queue[u4["queue_id"]].last_seen -= 30.0
+        u5 = (
+            await client.post("/api/matchmake/enqueue", json={"client_id": "u5"})
+        ).json()
+        assert u5["status"] == "waiting"
+        await client.post("/api/matchmake/cancel", json={"queue_id": u5["queue_id"]})
+
+        # Scenarios 7, 8, 9, 10: Create room, /room/ID route, join via code, reconnect, HTTP solve
+        cr = (
+            await client.post(
+                "/api/rooms", json={"map_id": "crimson_harbor", "codename": "Host"}
+            )
+        ).json()
+        room_page = await client.get(f"/room/{cr['room_code']}")
+        assert room_page.status_code == 200
+        assert "ATLAS OF CONVERGENCE" in room_page.text
+
+        jn = (
+            await client.post(
+                "/api/rooms/join",
+                json={"room_code": cr["room_code"], "codename": "QR Guest"},
+            )
+        ).json()
+        assert jn["side"] == "east"
+
+        # Reconnect with existing player_id succeeds
+        reconn = (
+            await client.post(
+                "/api/rooms/join",
+                json={"room_code": cr["room_code"], "player_id": cr["player_id"]},
+            )
+        ).json()
+        assert reconn["player_id"] == cr["player_id"]
+
+        # Full HTTP action solve (Lock I -> Lock II -> Stage III)
+        m = get_map("crimson_harbor")
+        await client.post(
+            f"/api/rooms/{cr['room_code']}/action",
+            json={
+                "player_id": cr["player_id"],
+                "action": "slot_token",
+                "payload": {"token_id": m.locks[0].expected_west_token_id},
+            },
+        )
+        res_l1 = await client.post(
+            f"/api/rooms/{cr['room_code']}/action",
+            json={
+                "player_id": jn["player_id"],
+                "action": "slot_token",
+                "payload": {"token_id": m.locks[0].expected_east_token_id},
+            },
+        )
+        assert res_l1.json()["stage"] == 2
+
+        await client.post(
+            f"/api/rooms/{cr['room_code']}/action",
+            json={
+                "player_id": cr["player_id"],
+                "action": "slot_token",
+                "payload": {"token_id": m.locks[1].expected_west_token_id},
+            },
+        )
+        res_l2 = await client.post(
+            f"/api/rooms/{cr['room_code']}/action",
+            json={
+                "player_id": jn["player_id"],
+                "action": "slot_token",
+                "payload": {"token_id": m.locks[1].expected_east_token_id},
+            },
+        )
+        assert res_l2.json()["stage"] == 3
+
+        await client.post(
+            f"/api/rooms/{cr['room_code']}/action",
+            json={
+                "player_id": cr["player_id"],
+                "action": "select_seam",
+                "payload": {"seam_id": m.meeting_seam_id},
+            },
+        )
+        res_solved = await client.post(
+            f"/api/rooms/{cr['room_code']}/action",
+            json={
+                "player_id": jn["player_id"],
+                "action": "select_seam",
+                "payload": {"seam_id": m.meeting_seam_id},
+            },
+        )
+        assert res_solved.json()["status"] == "solved"
+        assert res_solved.json()["revealed_full_map"] is not None

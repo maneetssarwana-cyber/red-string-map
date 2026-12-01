@@ -2,6 +2,7 @@ import { openInteractiveDemo } from "./demoModal.js";
 import { iconSvg } from "./icons.js";
 import { runCompassLoader } from "./loadingScreen.js";
 import { renderMapSvg, renderPingsMarkup } from "./mapRenderer.js";
+import { renderQrSvg } from "./qr.js";
 import { cartographyStage } from "./scene3d.js";
 import { playThreadMatchSequence } from "./threadMatch.js";
 
@@ -21,6 +22,7 @@ function getOrCreateClientId() {
 
 const state = {
   screen: "lobby", // "lobby" | "room"
+  realtimeMode: "hybrid", // "http" | "hybrid"
   maps: [],
   selectedMapId: "crimson_harbor",
   codenameInput: "",
@@ -28,9 +30,12 @@ const state = {
   allowSelfMatch: false,
   clientId: getOrCreateClientId(),
   lobbyStatus: null,
-  matchingWs: null,
+  activeQueueId: null,
+  matchPollTimer: null,
   creds: null,
   roomWs: null,
+  roomPollTimer: null,
+  roomLocalTickTimer: null,
   roomView: null,
   activeLandmarkId: null,
   revealedHighlightIds: [],
@@ -38,6 +43,7 @@ const state = {
   lastKnownMapId: null,
   lastPartnerConnected: null,
   lastMapRenderKey: null,
+  showInviteDrawer: false,
   copiedNotice: false,
   chatDraft: "",
 };
@@ -67,15 +73,40 @@ function wsUrl(path) {
   return `${proto}//${window.location.host}${path}`;
 }
 
+function getRoomCodeFromUrl() {
+  const match = window.location.pathname.match(/^\/room\/([A-Za-z0-9]{4,8})\/?$/);
+  if (match) return match[1].toUpperCase();
+  const q = new URL(window.location.href).searchParams.get("room");
+  return q ? q.trim().toUpperCase() : null;
+}
+
+function buildShareUrl(roomCode) {
+  return `${window.location.origin}/room/${roomCode}`;
+}
+
 function saveCreds(creds) {
   state.creds = creds;
   sessionStorage.setItem("rst_creds", JSON.stringify(creds));
-  const url = new URL(window.location.href);
-  url.searchParams.set("room", creds.room_code);
-  window.history.replaceState({}, "", url.toString());
+  window.history.replaceState({}, "", `/room/${creds.room_code}`);
+}
+
+function stopRoomTransport() {
+  if (state.roomWs) {
+    state.roomWs.close();
+    state.roomWs = null;
+  }
+  if (state.roomPollTimer) {
+    clearInterval(state.roomPollTimer);
+    state.roomPollTimer = null;
+  }
+  if (state.roomLocalTickTimer) {
+    clearInterval(state.roomLocalTickTimer);
+    state.roomLocalTickTimer = null;
+  }
 }
 
 function clearCreds() {
+  stopRoomTransport();
   state.creds = null;
   state.roomView = null;
   state.lastKnownStage = null;
@@ -83,20 +114,22 @@ function clearCreds() {
   state.lastPartnerConnected = null;
   state.lastMapRenderKey = null;
   state.revealedHighlightIds = [];
-  if (state.roomWs) {
-    state.roomWs.close();
-    state.roomWs = null;
-  }
+  state.showInviteDrawer = false;
   sessionStorage.removeItem("rst_creds");
-  const url = new URL(window.location.href);
-  url.searchParams.delete("room");
-  window.history.replaceState({}, "", url.toString());
+  window.history.replaceState({}, "", "/");
 }
 
-async function fetchMaps() {
-  const res = await fetch("/api/maps");
-  if (res.ok) {
-    state.maps = await res.json();
+async function fetchHealthAndMaps() {
+  const [healthRes, mapsRes] = await Promise.all([
+    fetch("/api/health").catch(() => null),
+    fetch("/api/maps").catch(() => null),
+  ]);
+  if (healthRes && healthRes.ok) {
+    const h = await healthRes.json();
+    state.realtimeMode = h.realtime_mode || "hybrid";
+  }
+  if (mapsRes && mapsRes.ok) {
+    state.maps = await mapsRes.json();
   }
 }
 
@@ -135,70 +168,139 @@ function triggerMatchAnimationForTransition(prevStage, nextView) {
   });
 }
 
-function connectRoomSocket() {
-  if (!state.creds) return;
-  if (state.roomWs) {
-    state.roomWs.close();
+function applyIncomingRoomView(nextView) {
+  const sameMap = state.lastKnownMapId === nextView.map_meta.id;
+  const prevStage = sameMap ? state.lastKnownStage : null;
+  const prevPartner = sameMap ? state.lastPartnerConnected : null;
+
+  state.roomView = nextView;
+  state.screen = "room";
+  state.lastKnownStage = nextView.stage;
+  state.lastKnownMapId = nextView.map_meta.id;
+  state.lastPartnerConnected = nextView.partner_connected;
+  cartographyStage.setMode("room");
+  cartographyStage.setMatchState("idle");
+  render();
+
+  if (sameMap && prevPartner === false && nextView.partner_connected && nextView.stage === 1) {
+    playThreadMatchSequence({
+      title: `Partner Joined · ${nextView.partner_codename || "Traveler"}`,
+      subtitle: "Both halves of the map are now connected. Compare clues to begin!",
+      onRevealMap: () => {},
+    });
+  } else if (sameMap && prevStage !== null && nextView.stage > prevStage) {
+    triggerMatchAnimationForTransition(prevStage, nextView);
   }
-  const { room_code, player_id } = state.creds;
-  const ws = new WebSocket(wsUrl(`/ws/room/${room_code}/${player_id}`));
-  state.roomWs = ws;
-
-  ws.onmessage = (ev) => {
-    const msg = JSON.parse(ev.data);
-    if (msg.type === "room_state") {
-      const nextView = msg.payload;
-      const sameMap = state.lastKnownMapId === nextView.map_meta.id;
-      const prevStage = sameMap ? state.lastKnownStage : null;
-      const prevPartner = sameMap ? state.lastPartnerConnected : null;
-
-      state.roomView = nextView;
-      state.screen = "room";
-      state.lastKnownStage = nextView.stage;
-      state.lastKnownMapId = nextView.map_meta.id;
-      state.lastPartnerConnected = nextView.partner_connected;
-      cartographyStage.setMode("room");
-      cartographyStage.setMatchState("idle");
-      render();
-
-      if (sameMap && prevPartner === false && nextView.partner_connected && nextView.stage === 1) {
-        playThreadMatchSequence({
-          title: `Partner Joined · ${nextView.partner_codename || "Traveler"}`,
-          subtitle: "Both halves of the map are now connected. Compare clues to begin!",
-          onRevealMap: () => {},
-        });
-      } else if (sameMap && prevStage !== null && nextView.stage > prevStage) {
-        triggerMatchAnimationForTransition(prevStage, nextView);
-      }
-    } else if (msg.type === "timer_tick" && state.roomView) {
-      state.roomView.time_remaining_seconds = msg.payload.time_remaining_seconds;
-      state.roomView.elapsed_seconds = msg.payload.elapsed_seconds;
-      state.roomView.penalty_seconds = msg.payload.penalty_seconds;
-      const timerEl = document.getElementById("timer-readout");
-      const badgeEl = document.getElementById("timer-badge");
-      if (timerEl) {
-        timerEl.textContent = formatTimer(msg.payload.time_remaining_seconds);
-      }
-      if (badgeEl) {
-        badgeEl.classList.toggle("overtime", msg.payload.time_remaining_seconds < 0);
-      }
-    }
-  };
-
-  ws.onclose = (ev) => {
-    if (ev.code === 4403 || ev.code === 4404) {
-      clearCreds();
-      state.screen = "lobby";
-      cartographyStage.setMode("lobby");
-      state.lobbyStatus = { kind: "error", text: "Room expired or closed." };
-      render();
-    }
-  };
 }
 
-function sendAction(action, payload = {}) {
+function updateTimerDom(remainingSeconds) {
+  const timerEl = document.getElementById("timer-readout");
+  const badgeEl = document.getElementById("timer-badge");
+  if (timerEl) timerEl.textContent = formatTimer(remainingSeconds);
+  if (badgeEl) badgeEl.classList.toggle("overtime", remainingSeconds < 0);
+}
+
+async function pollRoomStateOnce() {
+  if (!state.creds) return;
+  const { room_code, player_id } = state.creds;
+  const res = await fetch(
+    `/api/rooms/${encodeURIComponent(room_code)}/state?player_id=${encodeURIComponent(player_id)}`
+  ).catch(() => null);
+  if (!res) return;
+  if (res.status === 404 || res.status === 403) {
+    clearCreds();
+    state.screen = "lobby";
+    cartographyStage.setMode("lobby");
+    state.lobbyStatus = { kind: "error", text: "Room expired or no longer active." };
+    render();
+    return;
+  }
+  if (res.ok) {
+    const view = await res.json();
+    applyIncomingRoomView(view);
+  }
+}
+
+function startRoomHttpPolling() {
+  if (state.roomPollTimer) return;
+  pollRoomStateOnce();
+  state.roomPollTimer = setInterval(pollRoomStateOnce, 950);
+  state.roomLocalTickTimer = setInterval(() => {
+    if (state.roomView && state.roomView.status === "playing") {
+      state.roomView.time_remaining_seconds -= 1;
+      state.roomView.elapsed_seconds += 1;
+      updateTimerDom(state.roomView.time_remaining_seconds);
+    }
+  }, 1000);
+}
+
+function connectRoomTransport() {
+  if (!state.creds) return;
+  stopRoomTransport();
+
+  if (state.realtimeMode === "http") {
+    startRoomHttpPolling();
+    return;
+  }
+
+  const { room_code, player_id } = state.creds;
+  let opened = false;
+  try {
+    const ws = new WebSocket(wsUrl(`/ws/room/${room_code}/${player_id}`));
+    state.roomWs = ws;
+
+    ws.onopen = () => {
+      opened = true;
+    };
+
+    ws.onmessage = (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === "room_state") {
+        applyIncomingRoomView(msg.payload);
+      } else if (msg.type === "timer_tick" && state.roomView) {
+        state.roomView.time_remaining_seconds = msg.payload.time_remaining_seconds;
+        state.roomView.elapsed_seconds = msg.payload.elapsed_seconds;
+        state.roomView.penalty_seconds = msg.payload.penalty_seconds;
+        updateTimerDom(msg.payload.time_remaining_seconds);
+      }
+    };
+
+    ws.onclose = (ev) => {
+      if (state.roomWs !== ws) return;
+      state.roomWs = null;
+      if (ev.code === 4403 || ev.code === 4404) {
+        clearCreds();
+        state.screen = "lobby";
+        cartographyStage.setMode("lobby");
+        state.lobbyStatus = { kind: "error", text: "Room expired or closed." };
+        render();
+      } else if (!opened) {
+        // Serverless hosts that reject WebSockets automatically fall back to HTTP sync
+        state.realtimeMode = "http";
+        startRoomHttpPolling();
+      }
+    };
+  } catch {
+    state.realtimeMode = "http";
+    startRoomHttpPolling();
+  }
+}
+
+async function sendAction(action, payload = {}) {
   if (state.roomWs && state.roomWs.readyState === WebSocket.OPEN) {
     state.roomWs.send(JSON.stringify({ action, payload }));
+    return;
+  }
+  if (!state.creds) return;
+  const { room_code, player_id } = state.creds;
+  const res = await fetch(`/api/rooms/${encodeURIComponent(room_code)}/action`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ player_id, action, payload }),
+  }).catch(() => null);
+  if (res && res.ok) {
+    const view = await res.json();
+    applyIncomingRoomView(view);
   }
 }
 
@@ -211,15 +313,15 @@ async function handleCreateRoom() {
       map_id: state.selectedMapId,
       codename: state.codenameInput || null,
     }),
-  });
-  if (!res.ok) {
+  }).catch(() => null);
+  if (!res || !res.ok) {
     state.lobbyStatus = { kind: "error", text: "Could not create room. Please try again." };
     render();
     return;
   }
   const creds = await res.json();
   saveCreds(creds);
-  connectRoomSocket();
+  connectRoomTransport();
 }
 
 async function handleJoinRoom(codeOverride = null) {
@@ -236,35 +338,69 @@ async function handleJoinRoom(codeOverride = null) {
       room_code: code,
       codename: state.codenameInput || null,
     }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
+  }).catch(() => null);
+  if (!res || !res.ok) {
+    const err = res ? await res.json().catch(() => ({})) : {};
     state.lobbyStatus = { kind: "error", text: err.detail || "Room code not found or already full." };
+    state.screen = "lobby";
     render();
     return;
   }
   const creds = await res.json();
   saveCreds(creds);
-  connectRoomSocket();
+  connectRoomTransport();
 }
 
-function handleFindStranger() {
-  if (state.matchingWs) {
-    state.matchingWs.close();
-    state.matchingWs = null;
-    state.lobbyStatus = null;
-    cartographyStage.setMatchState("idle");
-    render();
+function stopMatchPolling() {
+  if (state.matchPollTimer) {
+    clearInterval(state.matchPollTimer);
+    state.matchPollTimer = null;
+  }
+}
+
+function handleMatchedPayload(data) {
+  stopMatchPolling();
+  state.activeQueueId = null;
+  cartographyStage.setMatchState("matched");
+  const creds = {
+    room_code: data.room_code,
+    player_id: data.player_id,
+    side: data.side,
+    codename: data.codename,
+  };
+  saveCreds(creds);
+  connectRoomTransport();
+  playThreadMatchSequence({
+    title: `Matched! Room ${creds.room_code}`,
+    subtitle: `You hold the ${
+      creds.side === "west" ? "West" : "East"
+    } half of the map. Your partner is waiting inside.`,
+    onRevealMap: () => {},
+  });
+}
+
+async function cancelRandomMatch() {
+  const qid = state.activeQueueId;
+  stopMatchPolling();
+  state.activeQueueId = null;
+  state.lobbyStatus = null;
+  cartographyStage.setMatchState("idle");
+  render();
+  if (qid) {
+    await fetch("/api/matchmake/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ queue_id: qid }),
+    }).catch(() => {});
+  }
+}
+
+async function handleFindStranger() {
+  if (state.activeQueueId) {
+    await cancelRandomMatch();
     return;
   }
-  const params = new URLSearchParams({
-    codename: state.codenameInput || "",
-    map_id: state.selectedMapId,
-    client_id: state.clientId,
-    allow_self: state.allowSelfMatch ? "true" : "false",
-  });
-  const ws = new WebSocket(wsUrl(`/ws/matchmake?${params.toString()}`));
-  state.matchingWs = ws;
+
   cartographyStage.setMatchState("searching");
   state.lobbyStatus = {
     kind: "waiting",
@@ -274,29 +410,48 @@ function handleFindStranger() {
   };
   render();
 
-  ws.onmessage = (ev) => {
-    const msg = JSON.parse(ev.data);
-    if (msg.type === "matched") {
-      state.matchingWs = null;
-      cartographyStage.setMatchState("matched");
-      saveCreds(msg.payload);
-      connectRoomSocket();
-      // Signature Hands Animation right on successful matchmaking
-      playThreadMatchSequence({
-        title: `Matched! Room ${msg.payload.room_code}`,
-        subtitle: `You hold the ${
-          msg.payload.side === "west" ? "West" : "East"
-        } half of the map. Your partner is waiting inside.`,
-        onRevealMap: () => {},
-      });
-    }
-  };
-  ws.onclose = () => {
-    if (state.matchingWs === ws) {
-      state.matchingWs = null;
+  const res = await fetch("/api/matchmake/enqueue", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      map_id: state.selectedMapId,
+      codename: state.codenameInput || null,
+      client_id: state.clientId,
+      allow_self: state.allowSelfMatch,
+    }),
+  }).catch(() => null);
+
+  if (!res || !res.ok) {
+    cartographyStage.setMatchState("idle");
+    state.lobbyStatus = { kind: "error", text: "Could not reach matchmaking service. Please retry." };
+    render();
+    return;
+  }
+
+  const data = await res.json();
+  if (data.status === "matched") {
+    handleMatchedPayload(data);
+    return;
+  }
+
+  state.activeQueueId = data.queue_id;
+  state.matchPollTimer = setInterval(async () => {
+    if (!state.activeQueueId) return;
+    const sRes = await fetch(
+      `/api/matchmake/status?queue_id=${encodeURIComponent(state.activeQueueId)}`
+    ).catch(() => null);
+    if (!sRes || !sRes.ok) return;
+    const statusData = await sRes.json();
+    if (statusData.status === "matched") {
+      handleMatchedPayload(statusData);
+    } else if (statusData.status === "expired" || statusData.status === "cancelled") {
+      stopMatchPolling();
+      state.activeQueueId = null;
       cartographyStage.setMatchState("idle");
+      state.lobbyStatus = { kind: "error", text: "Queue session expired. Click Random Match to retry." };
+      render();
     }
-  };
+  }, 900);
 }
 
 function openDemoModal() {
@@ -325,7 +480,7 @@ function renderLobby() {
     })
     .join("");
 
-  const isSearching = Boolean(state.matchingWs);
+  const isSearching = Boolean(state.activeQueueId);
 
   return `
     <header class="masthead">
@@ -335,7 +490,7 @@ function renderLobby() {
       </div>
       <nav class="masthead-nav" aria-label="Primary actions">
         <button type="button" id="nav-demo-btn" class="btn btn-sm btn-gold">
-          Try a Demo
+          How to Play
         </button>
         <button type="button" id="top-create-btn" class="btn btn-sm btn-burgundy">
           Create Room
@@ -351,31 +506,31 @@ function renderLobby() {
             Two Strangers. Two Halves of a Map.
           </h1>
           <p class="hero-subtitle" style="margin:14px 0 22px;font-size:1.08rem;">
-            You see only the left or right half of an antique map. Compare clues with your partner
-            to solve two locks and uncover where your paths meet.
+            You see only half of an antique map. Pair up randomly or invite a friend by QR code,
+            combine your clues, and find where your paths meet.
           </p>
 
           <div style="display:flex;gap:10px;flex-wrap:wrap;">
             <button type="button" id="hero-demo-btn" class="btn btn-gold">
-              ${iconSvg("compass", 16)} Try a 60s Interactive Demo
+              ${iconSvg("compass", 16)} How to Play (60s Demo)
             </button>
             <button type="button" id="hero-create-btn" class="btn">
-              ${iconSvg("users", 16)} Create Room &amp; Invite
+              ${iconSvg("users", 16)} Create Room &amp; QR Invite
             </button>
           </div>
 
           <div class="landing-steps-inline">
             <div class="landing-step-pill">
-              <strong>1. INSPECT</strong>
-              Click landmarks on your half to read private clues.
+              <strong>1. RANDOM MATCH</strong>
+              Pair live with an online player from any device.
             </div>
             <div class="landing-step-pill">
-              <strong>2. COMBINE</strong>
-              Chat with your partner &amp; slot matching clues together.
+              <strong>2. CREATE A ROOM</strong>
+              Share a scannable QR code or room link.
             </div>
             <div class="landing-step-pill">
-              <strong>3. CONVERGE</strong>
-              Pin the shared crossing to unite the map &amp; reveal the thread.
+              <strong>3. SOLVE TOGETHER</strong>
+              Combine clues to tie the thread at the meeting point.
             </div>
           </div>
         </section>
@@ -383,7 +538,7 @@ function renderLobby() {
         <section id="expedition-console-section" class="desk-panel" style="padding:24px;">
           <div class="parchment-dossier" style="padding:20px;margin-bottom:16px;">
             <div class="dossier-head-row">
-              <span class="mono" style="font-size:0.72rem;color:#4a3f33;">START PLAYING</span>
+              <span class="mono" style="font-size:0.72rem;color:#4a3f33;">CHOOSE HOW TO PLAY</span>
               <span class="archive-stamp">2 PLAYERS</span>
             </div>
 
@@ -410,7 +565,7 @@ function renderLobby() {
                   ${
                     state.lobbyStatus
                       ? escapeHtml(state.lobbyStatus.text)
-                      : "Match randomly with an online player or share a room code."
+                      : "Match randomly with an online player or create a private room."
                   }
                 </div>
               </div>
@@ -426,7 +581,7 @@ function renderLobby() {
                 ${iconSvg("users", 16)} ${isSearching ? "Searching..." : "Random Match"}
               </button>
               <button type="button" id="create-room-btn" class="btn btn-parchment">
-                ${iconSvg("compass", 16)} Create Room
+                ${iconSvg("compass", 16)} Create a Room
               </button>
             </div>
 
@@ -438,7 +593,7 @@ function renderLobby() {
 
           <div style="margin-bottom:14px;">
             <div class="mono" style="font-size:0.71rem;color:var(--gold);margin-bottom:6px;">
-              CHOOSE MAP (3 MAPS · TIMED)
+              SELECT MAP (3 MAPS · TIMED)
             </div>
             <div class="chart-list">${mapList}</div>
           </div>
@@ -448,10 +603,10 @@ function renderLobby() {
               id="join-code-input"
               class="text-input mono"
               maxlength="6"
-              placeholder="ENTER 5-LETTER CODE"
+              placeholder="ENTER ROOM CODE"
               value="${escapeHtml(state.joinCodeInput)}"
             />
-            <button type="submit" class="btn btn-gold">Join Code</button>
+            <button type="submit" class="btn btn-gold">Join Room</button>
           </form>
         </section>
       </div>
@@ -461,7 +616,7 @@ function renderLobby() {
 
 function getSimpleObjective(v) {
   if (v.status === "waiting_for_partner") {
-    return "Waiting for your partner! Click <strong>2nd Tab</strong> above (or send the Invite link) to bring in the East player.";
+    return "Waiting for your partner! Scan the QR code from another phone, or copy the invite link below.";
   }
   if (v.stage === 1) {
     return "<strong>Step 1 of 3:</strong> Click a landmark on your map to read a clue, talk in Chat, then click <strong>Use This Clue</strong> on the matching card.";
@@ -473,6 +628,30 @@ function getSimpleObjective(v) {
     return "<strong>Final Step:</strong> Compare your crossing descriptions in Chat, then click the matching spot below (or on the map seam)!";
   }
   return "<strong>Solved!</strong> Both halves are united. Try Map 2 or Map 3 below!";
+}
+
+function renderInviteCard(v) {
+  const shareUrl = buildShareUrl(v.room_code);
+  return `
+    <div class="invite-qr-card">
+      <div class="qr-box">${renderQrSvg(shareUrl)}</div>
+      <div>
+        <div class="mono" style="font-size:0.72rem;color:#4a3f33;letter-spacing:0.08em;">
+          INVITE PARTNER · ROOM <strong style="font-size:0.9rem;">${escapeHtml(v.room_code)}</strong>
+        </div>
+        <h3 style="font-size:1.15rem;color:var(--ink);margin:4px 0;">Scan QR or Share Link</h3>
+        <div class="invite-url-chip">${escapeHtml(shareUrl)}</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" id="card-copy-link-btn" class="btn btn-sm btn-burgundy">
+            ${iconSvg("copy", 13)} ${state.copiedNotice ? "Link copied!" : "Copy Invite Link"}
+          </button>
+          <button type="button" class="btn btn-sm btn-parchment" data-open-partner="1">
+            ${iconSvg("external", 13)} Open 2nd Tab
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
 }
 
 function renderRoom(v) {
@@ -525,16 +704,7 @@ function renderRoom(v) {
 
   const lockBoardHtml = (() => {
     if (v.status === "waiting_for_partner") {
-      return `
-        <div class="status-banner waiting">
-          <span>Share code <strong class="mono">${escapeHtml(
-            v.room_code
-          )}</strong> or open a 2nd tab to start.</span>
-          <button type="button" class="btn btn-sm btn-parchment" data-open-partner="1">
-            ${iconSvg("external", 14)} Open 2nd Tab
-          </button>
-        </div>
-      `;
+      return renderInviteCard(v);
     }
 
     if (v.status === "solved" && v.revealed_full_map) {
@@ -692,9 +862,12 @@ function renderRoom(v) {
         <div class="room-code-chip">
           <span>${escapeHtml(v.room_code)}</span>
           <button type="button" id="copy-link-btn" class="btn btn-sm" style="min-height:28px;padding:2px 8px;">
-            ${iconSvg("copy", 13)} ${state.copiedNotice ? "Copied" : "Invite"}
+            ${iconSvg("copy", 13)} ${state.copiedNotice ? "Link copied!" : "Copy Invite Link"}
           </button>
-          <button type="button" class="btn btn-sm btn-gold" data-open-partner="1" style="min-height:28px;padding:2px 8px;">
+          <button type="button" id="toggle-qr-btn" class="btn btn-sm btn-gold" style="min-height:28px;padding:2px 8px;">
+            QR
+          </button>
+          <button type="button" class="btn btn-sm" data-open-partner="1" style="min-height:28px;padding:2px 8px;">
             ${iconSvg("external", 13)} 2nd Tab
           </button>
         </div>
@@ -710,6 +883,8 @@ function renderRoom(v) {
         <button type="button" id="leave-room-btn" class="btn btn-sm">Lobby</button>
       </div>
     </header>
+
+    ${state.showInviteDrawer && v.status !== "waiting_for_partner" ? renderInviteCard(v) : ""}
 
     <main class="room-grid">
       <section class="left-column">
@@ -880,6 +1055,18 @@ function attachMap3dTilt() {
   });
 }
 
+async function copyInviteUrl() {
+  if (!state.roomView) return;
+  const shareUrl = buildShareUrl(state.roomView.room_code);
+  await navigator.clipboard?.writeText(shareUrl).catch(() => {});
+  state.copiedNotice = true;
+  render();
+  setTimeout(() => {
+    state.copiedNotice = false;
+    render();
+  }, 2000);
+}
+
 function bindEvents() {
   if (state.screen === "lobby") {
     const codeInput = document.getElementById("codename-input");
@@ -907,7 +1094,7 @@ function bindEvents() {
     document.getElementById("create-room-btn")?.addEventListener("click", handleCreateRoom);
     document.getElementById("top-create-btn")?.addEventListener("click", handleCreateRoom);
     document.getElementById("find-stranger-btn")?.addEventListener("click", handleFindStranger);
-    document.getElementById("cancel-match-btn")?.addEventListener("click", handleFindStranger);
+    document.getElementById("cancel-match-btn")?.addEventListener("click", cancelRandomMatch);
     document.getElementById("allow-self-toggle")?.addEventListener("change", (e) => {
       state.allowSelfMatch = Boolean(e.target.checked);
     });
@@ -924,6 +1111,10 @@ function bindEvents() {
   cartographyStage.setMode("room");
 
   document.getElementById("room-demo-btn")?.addEventListener("click", openDemoModal);
+  document.getElementById("toggle-qr-btn")?.addEventListener("click", () => {
+    state.showInviteDrawer = !state.showInviteDrawer;
+    render();
+  });
 
   document.getElementById("leave-room-btn")?.addEventListener("click", () => {
     clearCreds();
@@ -932,23 +1123,13 @@ function bindEvents() {
     render();
   });
 
-  document.getElementById("copy-link-btn")?.addEventListener("click", async () => {
-    if (!state.roomView) return;
-    const shareUrl = `${window.location.origin}/?room=${state.roomView.room_code}`;
-    await navigator.clipboard?.writeText(shareUrl).catch(() => {});
-    state.copiedNotice = true;
-    render();
-    setTimeout(() => {
-      state.copiedNotice = false;
-      render();
-    }, 1800);
-  });
+  document.getElementById("copy-link-btn")?.addEventListener("click", copyInviteUrl);
+  document.getElementById("card-copy-link-btn")?.addEventListener("click", copyInviteUrl);
 
   document.querySelectorAll("[data-open-partner]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (!state.roomView) return;
-      const partnerUrl = `${window.location.origin}/?room=${state.roomView.room_code}`;
-      window.open(partnerUrl, "_blank", "noopener");
+      window.open(buildShareUrl(state.roomView.room_code), "_blank", "noopener");
     });
   });
 
@@ -1126,22 +1307,22 @@ async function boot() {
     ? Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 1200))])
     : Promise.resolve();
 
-  await runCompassLoader(Promise.all([fetchMaps(), fontsReady]));
+  await runCompassLoader(Promise.all([fetchHealthAndMaps(), fontsReady]));
 
   const saved = sessionStorage.getItem("rst_creds");
-  const urlRoom = new URL(window.location.href).searchParams.get("room");
+  const urlRoom = getRoomCodeFromUrl();
 
   if (saved) {
     const parsed = JSON.parse(saved);
-    if (!urlRoom || urlRoom.toUpperCase() === parsed.room_code) {
+    if (!urlRoom || urlRoom === parsed.room_code) {
       state.creds = parsed;
-      connectRoomSocket();
+      connectRoomTransport();
       return;
     }
   }
 
   if (urlRoom) {
-    state.joinCodeInput = urlRoom.toUpperCase();
+    state.joinCodeInput = urlRoom;
     await handleJoinRoom(urlRoom);
     return;
   }
